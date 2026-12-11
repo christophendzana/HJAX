@@ -2,26 +2,20 @@ package hsupertable.model;
 
 import hsupertable.model.structure.CellNode;
 import hsupertable.model.structure.CellStructureEvent;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
 import hsupertable.model.structure.CellStructureListener;
 import hsupertable.model.structure.CellStructureModel;
 
+import java.util.*;
+
 /**
- * Implémentation par défaut de {@link CellStructureModel}.Stockage creux : une cellule n'a une entrée que si on lui a demandé un noeud
- ou un style.
+ * Implémentation par défaut de {@link CellStructureModel}.Stockage creux : 
+ * une cellule n'a une entrée que si on lui a demandé un noeud ou un style.
  *
  * Il n'y a donc plus de tableau Cell[][] à redimensionner ni à
  resynchroniser après une insertion ou une suppression — c'était la source
  d'une classe entière de bugs dans l'ancien HDefaultTableModel.
-
- Reprend la logique de l'ancien MergeModel (liste de régions + index,
- décalage lors des insertions/suppressions) et de l'ancien InternalGrid
- (construction de grilles, bordure partagée).
  */
+
 public class DefaultCellStructureModel implements CellStructureModel {
 
     public static final float MIN_DIVIDER_RATIO = 0.15f;
@@ -489,6 +483,7 @@ public class DefaultCellStructureModel implements CellStructureModel {
             throw new IllegalArgumentException("Aucun noeud " + path + " en (" + row + "," + col + ")");
         }
         return node;
+
     }
 
     private static long key(int row, int col) {
@@ -505,7 +500,7 @@ public class DefaultCellStructureModel implements CellStructureModel {
 
     /**
      * Noeud modifiable. Seul ce modèle en détient des références modifiables ;
-     * le reste du monde ne voit que {@link CellNode}.
+     * le reste des classes ne voit que {@link CellNode}.
      */
     private static final class Node implements CellNode {
 

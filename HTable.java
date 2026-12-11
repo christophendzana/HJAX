@@ -5,39 +5,27 @@ import hsupertable.geometry.TableGeometry;
 import hsupertable.geometry.TableGeometry.InternalCellHit;
 import hsupertable.geometry.TableStructureIntegrity;
 import hsupertable.menu.*;
-import hsupertable.model.structure.CellNode;
-import hsupertable.model.CellStyle;
+import hsupertable.model.*;
 import hsupertable.model.selection.CellSelectionModel;
+import hsupertable.model.structure.CellNode;
 import hsupertable.model.structure.CellStructureEvent;
-import hsupertable.model.DefaultCellStructureModel;
-import hsupertable.model.HDefaultTableModel;
-import hsupertable.model.MergeRegion;
-import hsupertable.model.SubCellPath;
+import hsupertable.model.structure.CellStructureListener;
+import hsupertable.model.structure.CellStructureModel;
 import hsupertable.style.HTableStyle;
 import hsupertable.style.HTableStyle.HeaderStyle;
 import hsupertable.view.HBasicTableUI;
+import hsupertable.view.HCheckBoxEditor;
+
 import javax.swing.*;
-import javax.swing.JTable;
-import javax.swing.table.DefaultTableModel;
-import javax.swing.table.JTableHeader;
-import javax.swing.table.TableModel;
-import javax.swing.table.TableRowSorter;
+import javax.swing.event.*;
+import javax.swing.table.*;
 import java.awt.*;
 import java.awt.event.FocusAdapter;
 import java.awt.event.FocusEvent;
-import java.text.Collator;
 import java.util.*;
 import java.util.List;
-import java.util.function.Consumer;
-import javax.swing.event.ChangeEvent;
-import javax.swing.event.ListSelectionEvent;
-import javax.swing.event.RowSorterEvent;
-import javax.swing.event.TableColumnModelEvent;
-import javax.swing.event.TableColumnModelListener;
-import javax.swing.event.TableModelEvent;
-import hsupertable.model.structure.CellStructureListener;
-import hsupertable.model.structure.CellStructureModel;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 
 /**
  * HTable — Tableau Swing avancé inspiré des outils tableau de Microsoft Word.
@@ -51,7 +39,7 @@ import java.util.function.BiConsumer;
 public class HTable extends JTable {
 
     // =========================================================================
-    // CONSTANTES PUBLIQUES 
+    // CONSTANTES PUBLIQUES
     // =========================================================================
     // -- Direction du texte --
     public static final int TEXT_HORIZONTAL = 0;
@@ -121,12 +109,22 @@ public class HTable extends JTable {
     private final Map<Integer, Class<?>> declaredColumnClasses = new HashMap<>();
 
     /**
+     * Comparateurs de tri enregistrés par le développeur, indexés par classe de
+     * valeur (voir {@link #setDefaultComparator}). Consultés avant le comparateur
+     * intégré {@link ColumnComparators#DEFAULT}.
+     * <p>
+     * Stockés dans HTable et non dans le TableRowSorter, car le sorter est recréé
+     * à chaque tri : un comparateur posé dessus serait perdu.
+     */
+    private final Map<Class<?>, Comparator<?>> defaultComparators = new HashMap<>();
+
+    /**
      * Contrôleur des événements souris/clavier.
      */
     private MenuHandler menuController;
 
     // =========================================================================
-    // ÉTATS VISUELS 
+    // ÉTATS VISUELS
     // =========================================================================
     private int highlightedRow = -1;
     private int hoveredRow = -1;
@@ -173,7 +171,7 @@ public class HTable extends JTable {
     private int editingColumnIndex = -1;
 
     // =========================================================================
-    // OPTIONS DE STYLE 
+    // OPTIONS DE STYLE
     // =========================================================================
     private boolean headerRowEnabled = true;
     private boolean totalRowEnabled = false;
@@ -245,6 +243,7 @@ public class HTable extends JTable {
         setLayout(null);
         internalEditor.setVisible(false);
         add(internalEditor);
+        setDefaultEditor(Boolean.class, new HCheckBoxEditor());
         // Éditeur d'en-tête — invisible par défaut
         headerEditor.setVisible(false);
         headerEditor.setBorder(BorderFactory.createLineBorder(new Color(13, 110, 253), 2));
@@ -350,7 +349,7 @@ public class HTable extends JTable {
     }
 
     // ── ONGLET CRÉATION ──────────────────────────────────────────────────────
-    //  Options de style 
+    //  Options de style
     /**
      * Active ou désactive la mise en forme spéciale de la ligne d'en-tête.Quand
      * elle est active, la première ligne reçoit le fond headerBackground du
@@ -569,7 +568,7 @@ public class HTable extends JTable {
      * @param style BORDER_SOLID, BORDER_DASHED, BORDER_DOTTED ou BORDER_DOUBLE
      */
     public void setCellBorderSide(int row, int col, int sides,
-            Color color, float thickness, int style) {
+                                  Color color, float thickness, int style) {
         withStyle(row, col, s -> s.setBorderSides(sides, color, thickness, style));
         refreshUI();
     }
@@ -584,7 +583,7 @@ public class HTable extends JTable {
      * @param style
      */
     public void setCellBorderAll(int row, int col,
-            Color color, float thickness, int style) {
+                                 Color color, float thickness, int style) {
         setCellBorderSide(row, col, SIDE_ALL, color, thickness, style);
     }
 
@@ -776,7 +775,7 @@ public class HTable extends JTable {
      * @param style BORDER_SOLID, BORDER_DASHED, BORDER_DOTTED ou BORDER_DOUBLE
      */
     public void applyBorderToSelection(int sides, Color color,
-            float thickness, int style) {
+                                       float thickness, int style) {
         applyToSelection(s -> s.setBorderSides(sides, color, thickness, style));
     }
 
@@ -967,11 +966,11 @@ public class HTable extends JTable {
         // Changer le curseur selon le mode
         switch (mode) {
             case MODE_DRAW ->
-                setCursor(Cursor.getPredefinedCursor(Cursor.CROSSHAIR_CURSOR));
+                    setCursor(Cursor.getPredefinedCursor(Cursor.CROSSHAIR_CURSOR));
             case MODE_ERASE ->
-                setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                    setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
             default ->
-                setCursor(Cursor.getDefaultCursor());
+                    setCursor(Cursor.getDefaultCursor());
         }
         refreshUI();
     }
@@ -1034,7 +1033,7 @@ public class HTable extends JTable {
     }
 
     private void subdivideNode(int modelRow, int modelCol, SubCellPath path,
-            int splitType, float dividerRatio) {
+                               int splitType, float dividerRatio) {
         CellNode target = nodeOf(modelRow, modelCol, path);
         if (target == null) {
             return;
@@ -1051,7 +1050,7 @@ public class HTable extends JTable {
     }
 
     private void subdivideNodeAsGrid(int modelRow, int modelCol, SubCellPath path,
-            int nbRows, int nbCols) {
+                                     int nbRows, int nbCols) {
         CellNode target = nodeOf(modelRow, modelCol, path);
         if (target == null) {
             return;
@@ -1797,6 +1796,7 @@ public class HTable extends JTable {
         boolean success = splitModelCell(toModelRow(row), toModelColumn(col), targetRows, targetCols);
         refreshUI();
         return success;
+
     }
 
     private boolean splitModelCell(int modelRow, int modelCol, int targetRows, int targetCols) {
@@ -3163,7 +3163,7 @@ public class HTable extends JTable {
         }
         switch (e.getType()) {
             case TableModelEvent.INSERT ->
-                structureModel.rowsInserted(e.getFirstRow(), e.getLastRow());
+                    structureModel.rowsInserted(e.getFirstRow(), e.getLastRow());
             case TableModelEvent.DELETE -> {
                 adjustingStructure = true;
                 try {
@@ -3190,9 +3190,9 @@ public class HTable extends JTable {
     private void structureChanged(CellStructureEvent e) {
         switch (e.getType()) {
             case RESET, SHIFTED, MERGED, UNMERGED ->
-                clearInternalCellStates();
+                    clearInternalCellStates();
             default ->
-                pruneStaleInternalCells();
+                    pruneStaleInternalCells();
         }
         refreshUI();
     }
@@ -3210,6 +3210,47 @@ public class HTable extends JTable {
             return super.getColumnClass(column); // construction de JTable
         }
         return modelColumnClass(convertColumnIndexToModel(column));
+    }
+
+    // ── Résolution du renderer ───────────────────────────────────────────────
+    /**
+     * Renderer effectif d'une cellule entière : même contrat que
+     * {@link JTable#getCellRenderer(int, int)}, mais choisi d'après la classe
+     * de la VALEUR réellement affichée (voir {@link #getRendererFor}).
+     */
+    @Override
+    public TableCellRenderer getCellRenderer(int row, int column) {
+        return getRendererFor(row, column, getValueAt(row, column));
+    }
+
+    /**
+     * Renderer à utiliser pour une valeur donnée, dans la cellule vue
+     * (row, column). Sert aussi aux sous-cellules, dont la valeur n'est pas
+     * dans le TableModel.
+     * <p>
+     * Ordre de résolution :
+     * <ol>
+     * <li>renderer posé sur la TableColumn (contrat Swing, le plus
+     * spécifique) ;</li>
+     * <li>registre natif {@link #getDefaultRenderer(Class)} pour la classe de
+     * la valeur — et non celle de la colonne, qui peut être inférée ou
+     * mélangée ; si la valeur est null, classe de la colonne.</li>
+     * </ol>
+     * Le renderer de repli de HTable est simplement celui enregistré sur
+     * Object.class : aucun second registre n'est nécessaire.
+     *
+     * @param row ligne VUE
+     * @param column colonne VUE
+     * @param value valeur à dessiner (peut être null)
+     */
+    public TableCellRenderer getRendererFor(int row, int column, Object value) {
+        TableColumn tableColumn = getColumnModel().getColumn(column);
+        TableCellRenderer columnRenderer = tableColumn.getCellRenderer();
+        if (columnRenderer != null) {
+            return columnRenderer;
+        }
+        Class<?> type = (value != null) ? value.getClass() : getColumnClass(column);
+        return getDefaultRenderer(type);
     }
 
     private Class<?> modelColumnClass(int modelColumn) {
@@ -3232,6 +3273,51 @@ public class HTable extends JTable {
     }
 
     /**
+     * Associe un comparateur de tri à un type de valeur, comme
+     * {@link #setDefaultRenderer} le fait pour le rendu et
+     * {@link #setDefaultEditor} pour l'édition.
+     * <p>
+     * Le comparateur s'applique aux colonnes dont la classe (déclarée par
+     * {@link #setColumnClass} ou inférée de la première valeur non nulle) est
+     * {@code type} ou l'une de ses sous-classes. Il reçoit les valeurs brutes de
+     * la colonne, jamais leur représentation texte, et jamais {@code null} : les
+     * {@code null} sont placés par le sorter (premiers en tri croissant).
+     * <p>
+     * Le changement prend effet au prochain tri, pas sur un tri déjà affiché.
+     *
+     * @param type classe des valeurs concernées (par exemple un type métier)
+     * @param comparator comparateur à utiliser ; {@code null} retire
+     *        l'association et rétablit le comparateur intégré
+     */
+    public void setDefaultComparator(Class<?> type, Comparator<?> comparator) {
+        if (comparator == null) {
+            defaultComparators.remove(type);
+        } else {
+            defaultComparators.put(type, comparator);
+        }
+    }
+
+
+    /**
+     * Cherche le comparateur enregistré pour une classe : d'abord la classe
+     * elle-même, puis ses super-classes, de la plus proche à la plus lointaine.
+     * Les interfaces ne sont pas examinées.
+     *
+     * @param type classe de la colonne
+     * @return le comparateur trouvé, ou {@code null} si aucun n'est enregistré
+     *         (le comparateur intégré s'applique alors)
+     */
+    private Comparator<?> findRegisteredComparator(Class<?> type) {
+        for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+            Comparator<?> found = defaultComparators.get(c);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    /**
      * TableRowSorter dont aucune colonne n'est "sortable" au sens de
      * toggleSortOrder() — c'est ce que vérifie en premier le clic natif du
      * JTableHeader avant d'agir. Ça neutralise le tri-au-clic-n'importe-où de
@@ -3251,25 +3337,13 @@ public class HTable extends JTable {
 
             @Override
             public Comparator<?> getComparator(int column) {
-                Class<?> type = modelColumnClass(column);
-                if (type == String.class || !Comparable.class.isAssignableFrom(type)) {
-                    return Collator.getInstance();
-                }
-                return (Comparator<Object>) (a, b) -> {
-                    try {
-                        @SuppressWarnings("unchecked")
-                        Comparable<Object> comparable = (Comparable<Object>) a;
-                        return comparable.compareTo(b);
-                    } catch (ClassCastException mixedTypes) {
-                        return a.toString().compareTo(b.toString());
-                    }
-                };
+                Comparator<?> registered = findRegisteredComparator(modelColumnClass(column));
+                return registered != null ? registered : ColumnComparators.DEFAULT;
             }
 
             @Override
             protected boolean useToString(int column) {
-                Class<?> type = modelColumnClass(column);
-                return !(type == String.class || Comparable.class.isAssignableFrom(type));
+                return false;
             }
         };
     }

@@ -3,12 +3,12 @@ package hsupertable.model.structure;
 import hsupertable.model.CellStyle;
 
 /**
- * Un noeud de la structure d'une cellule, en lecture. La racine d'une case de
+ * Un nœud de la structure d'une cellule, en lecture. La racine d'une case de
  * la grille et une sous-cellule issue d'une subdivision sont le même type :
- * un arbre binaire dont chaque noeud interne coupe son espace en deux.
+ * un arbre binaire dont chaque nœud interne coupe son espace en deux.
  *
  * Interface de LECTURE : toute modification passe par
- * {@link HCellStructureModel}, qui garantit les invariants et notifie les
+ * {@link CellStructureModel}, qui garantit les invariants et notifie les
  * observateurs.
  */
 public interface CellNode {

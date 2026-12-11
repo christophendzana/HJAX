@@ -320,7 +320,6 @@ public class HTableFormula {
      * représente une construction syntaxique.
      */
     abstract static class Node {
-
         abstract Object evaluate(Evaluator eval) throws FormulaException;
     }
 

@@ -1,40 +1,31 @@
 package hsupertable.view;
 
 import hsupertable.HTable;
-import hsupertable.model.structure.CellNode;
-import hsupertable.model.CellStyle;
-import hsupertable.model.MergeRegion;
-import hsupertable.model.SubCellPath;
-import hsupertable.style.HTableStyle;
-import hsupertable.style.HTableStyle.HeaderStyle;
 import hsupertable.geometry.TableGeometry;
 import hsupertable.geometry.TableGeometry.InternalCellHit;
 import hsupertable.menu.HeaderContext;
 import hsupertable.menu.TableContext;
+import hsupertable.model.CellStyle;
+import hsupertable.model.MergeRegion;
+import hsupertable.model.SubCellPath;
+import hsupertable.model.structure.CellNode;
+import hsupertable.model.structure.CellStructureModel;
+import hsupertable.style.HTableStyle;
+import hsupertable.style.HTableStyle.HeaderStyle;
 
 import javax.swing.*;
+import javax.swing.event.MouseInputListener;
+import javax.swing.plaf.ActionMapUIResource;
+import javax.swing.plaf.InputMapUIResource;
+import javax.swing.plaf.UIResource;
 import javax.swing.plaf.basic.BasicTableUI;
 import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.JTableHeader;
-import java.awt.*;
-import java.awt.geom.AffineTransform;
 import javax.swing.table.TableCellEditor;
 import javax.swing.table.TableCellRenderer;
-
-import javax.swing.event.MouseInputListener;
-import java.awt.event.ActionEvent;
-import java.awt.event.FocusAdapter;
-import java.awt.event.FocusEvent;
-import java.awt.event.FocusListener;
-import java.awt.event.InputEvent;
-import java.awt.event.KeyEvent;
-import java.awt.event.MouseAdapter;
-import java.awt.event.MouseEvent;
-import java.util.ArrayList;
-import java.util.Collections;
-import javax.swing.plaf.ActionMapUIResource;
-import javax.swing.plaf.InputMapUIResource;
-import hsupertable.model.structure.CellStructureModel;
+import java.awt.*;
+import java.awt.event.*;
+import java.awt.geom.AffineTransform;
 
 /**
  * HBasicTableUI — Moteur de rendu visuel de HTable.
@@ -77,7 +68,7 @@ public class HBasicTableUI extends BasicTableUI {
 
         @Override
         public Component getTableCellRendererComponent(JTable jTable, Object value,
-                boolean isSelected, boolean hasFocus, int row, int column) {
+                                                       boolean isSelected, boolean hasFocus, int row, int column) {
 
             super.getTableCellRendererComponent(jTable, value, isSelected,
                     hasFocus, row, column);
@@ -174,7 +165,7 @@ public class HBasicTableUI extends BasicTableUI {
 
         @Override
         public Component getTableCellRendererComponent(JTable jTable, Object value,
-                boolean isSelected, boolean hasFocus, int row, int column) {
+                                                       boolean isSelected, boolean hasFocus, int row, int column) {
 
             super.getTableCellRendererComponent(jTable, value, isSelected, hasFocus, row, column);
 
@@ -242,6 +233,14 @@ public class HBasicTableUI extends BasicTableUI {
         this.table = null;
     }
 
+    /**
+     * Renderer de repli (texte riche de HTable), enregistré sur Object, String,
+     * Integer et Double. On le reconnaît par IDENTITÉ : tout autre renderer
+     * (même une sous-classe de ModernCellRenderer) a été choisi par le
+     * développeur et doit être respecté.
+     */
+    private ModernCellRenderer fallbackRenderer;
+
     @Override
     protected void installDefaults() {
         HTable t = table;
@@ -258,6 +257,8 @@ public class HBasicTableUI extends BasicTableUI {
             t.setGridColor(style.getGridColor());
             t.setSelectionBackground(style.getSelectionBackground());
             t.setSelectionForeground(style.getCellForeground());
+            t.setFont(style.getCellFont());
+            t.setForeground(style.getCellForeground());
         }
 
         // En-tête
@@ -273,12 +274,18 @@ public class HBasicTableUI extends BasicTableUI {
         }
 
         // Renderer de cellules — on l'installe pour tous les types
+        // Boolean n'est volontairement pas enregistré : Swing fournit la case à cocher.
         ModernCellRenderer renderer = new ModernCellRenderer();
+        fallbackRenderer = renderer;
         t.setDefaultRenderer(Object.class, renderer);
         t.setDefaultRenderer(String.class, renderer);
         t.setDefaultRenderer(Integer.class, renderer);
         t.setDefaultRenderer(Double.class, renderer);
-        t.setDefaultRenderer(Boolean.class, renderer);
+
+        TableCellRenderer current = t.getDefaultRenderer(Boolean.class);
+        if (current == null || current instanceof UIResource) {
+            t.setDefaultRenderer(Boolean.class, new HCheckBoxRenderer());
+        }
 
         // Taille confortable par défaut
         Dimension screen = Toolkit.getDefaultToolkit().getScreenSize();
@@ -288,7 +295,7 @@ public class HBasicTableUI extends BasicTableUI {
 
     @Override
     protected void uninstallDefaults() {
-        // Rien à restaurer explicitement 
+        // Rien à restaurer explicitement
     }
 
     @Override
@@ -369,7 +376,7 @@ public class HBasicTableUI extends BasicTableUI {
         };
     }
 
-    //GETTERS POUR LES HANDLERS 
+    //GETTERS POUR LES HANDLERS
     public SelectionHandler getSelectionHandler() {
         return selectionHandler;
     }
@@ -520,7 +527,7 @@ public class HBasicTableUI extends BasicTableUI {
         // Superpositions de sélection
         paintSelectionOverlays(g2, t);
 
-        // Indicateur de focus sur la ou la sous cellule active        
+        // Indicateur de focus sur la ou la sous cellule active
         if (t.getFocusedInternalCell() == null) {
             paintFocusIndicator(g2, t);
         } else {
@@ -547,6 +554,7 @@ public class HBasicTableUI extends BasicTableUI {
         CellStructureModel structure = t.getStructureModel();
         int modelRow = t.toModelRow(row);
         int modelCol = t.toModelColumn(col);
+
         if (modelRow < 0 || modelCol < 0 || structure.isAbsorbed(modelRow, modelCol)) {
             return;
         }
@@ -572,28 +580,23 @@ public class HBasicTableUI extends BasicTableUI {
             boolean isSubCell
     ) {
         if (node.isLeaf()) {
-            // La valeur d'une cellule entière vit dans le TableModel ; celle d'une
-            // sous-cellule, dans le noeud.
             Object value = isSubCell ? node.getValue() : t.getValueAt(row, col);
 
-            if (value != null && hasCustomRendererFor(t, t.getColumnClass(col))) {
-                paintViaTypedRenderer(g2, t, value, rect, row, col);
-                return;
-            }
-
-            // Chemin actuel — texte riche, inchangé
             HTableStyle style = t.getTableStyle();
             CellStyle nodeStyle = node.getStyle();
 
+            // HTable peint la surface de la cellule.
             Color bg;
             if (nodeStyle.hasBackground()) {
                 bg = nodeStyle.getBackground();
             } else {
                 bg = HTableColorResolver.resolveCellBackground(t, style, row, col);
             }
+
             if (bg == null) {
                 bg = style != null ? style.getCellBackground() : Color.WHITE;
             }
+
             g2.setColor(bg);
             g2.fillRect(rect.x, rect.y, rect.width, rect.height);
 
@@ -603,8 +606,21 @@ public class HBasicTableUI extends BasicTableUI {
                 g2.fillRect(rect.x, rect.y, rect.width, rect.height);
             }
 
+            // Le renderer est choisi d'après la classe de la VALEUR (cellule ou
+            // sous-cellule), pas celle de la colonne.
+            TableCellRenderer renderer = t.getRendererFor(row, col, value);
+            if (value != null
+                    && renderer != null
+                    && renderer != fallbackRenderer) {
+                paintViaTypedRenderer(
+                        g2, t, renderer, value, nodeStyle, rect, row, col);
+                return;
+            }
+
+            // Le rendu textuel spécifique de HTable reste en place.
             if (value != null) {
-                HTableTextPainter.paintCellText(g2, t, nodeStyle, style, rect, value.toString(), row, col);
+                HTableTextPainter.paintCellText(
+                        g2, t, nodeStyle, style, rect, value.toString(), row, col);
             }
             return;
         }
@@ -630,23 +646,45 @@ public class HBasicTableUI extends BasicTableUI {
     }
 
     /**
-     * Peint une feuille (racine ou sous-cellule) via le pipeline
-     * TableCellRenderer standard — bascule active uniquement quand un renderer
-     * non-défaut existe pour le type réel de la colonne d'origine (row, col),
-     * quelle que soit la profondeur de la feuille dans l'arbre de subdivision.
+     * Peint le contenu avec le TableCellRenderer choisi par Swing pour cette cellule.
+     * Le fond et la sélection ont déjà été peints par HTable.
      */
-    private void paintViaTypedRenderer(Graphics2D g2, HTable t, Object value, Rectangle rect, int row, int col) {
-        TableCellRenderer renderer = t.getCellRenderer(row, col);
+    private void paintViaTypedRenderer(
+            Graphics2D g2,
+            HTable t,
+            TableCellRenderer renderer,
+            Object value,
+            CellStyle nodeStyle,
+            Rectangle rect,
+            int row,
+            int col) {
+
         Component comp = renderer.getTableCellRendererComponent(
                 t, value, t.isCellSelected(row, col), false, row, col);
+
+        if (comp instanceof JLabel label
+                && label.getIcon() == null
+                && label.getText() != null) {
+            label.setHorizontalAlignment(nodeStyle.getHorizontalAlignment());
+            label.setVerticalAlignment(nodeStyle.getVerticalAlignment());
+        }
+
+        if (comp instanceof JComponent swingComponent) {
+            if (nodeStyle != null && nodeStyle.hasForeground()) {
+                swingComponent.setForeground(nodeStyle.getForeground());
+            }
+            swingComponent.setOpaque(false);
+        }
+
         comp.setBounds(0, 0, rect.width, rect.height);
 
-        Graphics2D cellG2 = (Graphics2D) g2.create(rect.x, rect.y, rect.width, rect.height);
+        Graphics2D cellG2 =
+                (Graphics2D) g2.create(rect.x, rect.y, rect.width, rect.height);
         comp.paint(cellG2);
         cellG2.dispose();
     }
 
-// =========================================================================
+    // =========================================================================
 // RENDU D'UNE SOUS-CELLULE INTERNE
 // =========================================================================
     private void paintInternalHover(Graphics2D g2, HTable t) {
@@ -716,8 +754,8 @@ public class HBasicTableUI extends BasicTableUI {
      * d'une zone fusionnée pour ne pas "couper" visuellement la fusion.
      */
     private void paintGlobalGrid(Graphics2D g2, HTable t,
-            int firstRow, int lastRow,
-            int firstCol, int lastCol) {
+                                 int firstRow, int lastRow,
+                                 int firstCol, int lastCol) {
 
         CellStructureModel structure = t.getStructureModel();
         Color gridColor = t.getGridColor();
@@ -883,16 +921,6 @@ public class HBasicTableUI extends BasicTableUI {
         g2.setStroke(new BasicStroke(1f));
     }
 
-    /**
-     * Vrai si un renderer autre que celui installé par défaut (Object.class,
-     * texte riche) a été enregistré pour cette classe — condition de bascule
-     * vers le pipeline TableCellRenderer standard.
-     */
-    private boolean hasCustomRendererFor(HTable t, Class<?> valueClass) {
-        TableCellRenderer renderer = t.getDefaultRenderer(valueClass);
-        return renderer != null && !(renderer instanceof ModernCellRenderer);
-    }
-
     private boolean hasCustomEditorFor(HTable t, Class<?> valueClass) {
         TableCellEditor editor = t.getDefaultEditor(valueClass);
         return editor != null;
@@ -1001,7 +1029,7 @@ public class HBasicTableUI extends BasicTableUI {
          * @param secondRect
          */
         public static void paintInternalBorders(Graphics2D g2, CellNode first, Rectangle firstRect,
-                CellNode second, Rectangle secondRect) {
+                                                CellNode second, Rectangle secondRect) {
             if (first != null) {
                 paintBorders(g2, first.getStyle(), firstRect);
             }
@@ -1024,7 +1052,7 @@ public class HBasicTableUI extends BasicTableUI {
         }
 
         public static Color resolveCellBackground(HTable t, HTableStyle style,
-                int row, int col) {
+                                                  int row, int col) {
             CellStyle cModel = t.getCellStyle(row, col);
 
             if (cModel != null && cModel.hasBackground()) {
@@ -1061,7 +1089,7 @@ public class HBasicTableUI extends BasicTableUI {
         }
 
         public static Color resolveSelectionOverlay(HTable t, HTableStyle style,
-                int row, int col) {
+                                                    int row, int col) {
 
             if (row == t.getHighlightedRow()) {
                 return style != null ? style.getHighlightBackground()
@@ -1074,10 +1102,10 @@ public class HBasicTableUI extends BasicTableUI {
             if (t.hasSelection() && t.getSelection().contains(row, col)) {
                 return style != null
                         ? new Color(
-                                style.getSelectionBackground().getRed(),
-                                style.getSelectionBackground().getGreen(),
-                                style.getSelectionBackground().getBlue(),
-                                70)
+                        style.getSelectionBackground().getRed(),
+                        style.getSelectionBackground().getGreen(),
+                        style.getSelectionBackground().getBlue(),
+                        70)
                         : new Color(13, 110, 253, 70);
             }
             if (t.getRowsSelected().contains(row)) {
@@ -1102,8 +1130,8 @@ public class HBasicTableUI extends BasicTableUI {
         }
 
         public static void paintCellText(Graphics2D g2, HTable t, CellStyle cModel,
-                HTableStyle style, Rectangle rect, String text,
-                int row, int col) {
+                                         HTableStyle style, Rectangle rect, String text,
+                                         int row, int col) {
 
             Font font = (style != null) ? style.getCellFont()
                     : new Font("Segoe UI", Font.PLAIN, 13);
@@ -1152,8 +1180,8 @@ public class HBasicTableUI extends BasicTableUI {
         }
 
         private static void paintHorizontalText(Graphics2D g2, String text, Font font, Color fg,
-                FontMetrics fm, int x, int y, int w, int h,
-                int hAlign, int vAlign) {
+                                                FontMetrics fm, int x, int y, int w, int h,
+                                                int hAlign, int vAlign) {
             g2.setColor(fg);
 
             String displayText = truncateText(fm, text, w);
@@ -1163,29 +1191,29 @@ public class HBasicTableUI extends BasicTableUI {
             int drawX;
             drawX = switch (hAlign) {
                 case SwingConstants.CENTER ->
-                    x + (w - textW) / 2;
+                        x + (w - textW) / 2;
                 case SwingConstants.RIGHT ->
-                    x + w - textW;
+                        x + w - textW;
                 default ->
-                    x;
+                        x;
             };
 
             int drawY;
             drawY = switch (vAlign) {
                 case SwingConstants.TOP ->
-                    y + textH;
+                        y + textH;
                 case SwingConstants.BOTTOM ->
-                    y + h;
+                        y + h;
                 default ->
-                    y + (h + textH) / 2 - fm.getDescent();
+                        y + (h + textH) / 2 - fm.getDescent();
             };
 
             g2.drawString(displayText, drawX, drawY);
         }
 
         private static void paintRotatedText(Graphics2D g2, String text, Font font, Color fg,
-                Rectangle rect, Insets margins,
-                int hAlign, int vAlign, int direction) {
+                                             Rectangle rect, Insets margins,
+                                             int hAlign, int vAlign, int direction) {
 
             AffineTransform originalTransform = g2.getTransform();
 
@@ -1212,21 +1240,21 @@ public class HBasicTableUI extends BasicTableUI {
             int drawX;
             drawX = switch (hAlign) {
                 case SwingConstants.CENTER ->
-                    -textW / 2;
+                        -textW / 2;
                 case SwingConstants.RIGHT ->
-                    availW / 2 - textW;
+                        availW / 2 - textW;
                 default ->
-                    -availW / 2;
+                        -availW / 2;
             };
 
             int drawY;
             drawY = switch (vAlign) {
                 case SwingConstants.TOP ->
-                    -availH / 2 + textH;
+                        -availH / 2 + textH;
                 case SwingConstants.BOTTOM ->
-                    availH / 2;
+                        availH / 2;
                 default ->
-                    textH / 2 - fm.getDescent();
+                        textH / 2 - fm.getDescent();
             };
 
             g2.setColor(fg);
@@ -1373,9 +1401,10 @@ public class HBasicTableUI extends BasicTableUI {
         private final SelectionHandler selectionHandler;
         private final ResizeHandler resizeHandler;
         private final InternalCellHandler internalCellHandler;
+        private Component dispatchComponent;
 
         TableMouseHandler(HTable table, SelectionHandler selectionHandler,
-                ResizeHandler resizeHandler, InternalCellHandler internalCellHandler) {
+                          ResizeHandler resizeHandler, InternalCellHandler internalCellHandler) {
             this.table = table;
             this.selectionHandler = selectionHandler;
             this.resizeHandler = resizeHandler;
@@ -1442,13 +1471,16 @@ public class HBasicTableUI extends BasicTableUI {
                 return;
             }
 
-            if (e.getClickCount() == 2 && table.isCellEditable(row, col)) {
-                table.editCellAt(row, col, e);
+            if (e.getClickCount() == 2 && startEditing(row, col, e)) {
                 return;
             }
 
             internalCellHandler.updateInternalFocusOnPress(e.getPoint());
             selectionHandler.handleSingleClick(row, col, e);
+
+            if (e.getClickCount() == 1) {
+                startEditing(row, col, e);
+            }
         }
 
         @Override
@@ -1480,6 +1512,14 @@ public class HBasicTableUI extends BasicTableUI {
             if (!SwingUtilities.isLeftMouseButton(e)) {
                 return;
             }
+
+            if (dispatchComponent != null) {
+                Component target = dispatchComponent;
+                dispatchComponent = null;
+                target.dispatchEvent(SwingUtilities.convertMouseEvent(table, e, target));
+                return;
+            }
+
             if (resizeHandler.handleMouseReleased(e)) {
                 return;
             }
@@ -1527,6 +1567,51 @@ public class HBasicTableUI extends BasicTableUI {
             return row >= 0 && row < table.getRowCount()
                     && col >= 0 && col < table.getColumnCount();
         }
+
+        private boolean startEditing(int row, int col, MouseEvent e) {
+            if (!table.isCellEditable(row, col)) {
+                return false;
+            }
+            if (e.getClickCount() == 1
+                    && (e.isShiftDown() || e.isControlDown() || !isPlainCell(row, col))) {
+                return false;
+            }
+            TableCellEditor editor = table.getCellEditor(row, col);
+            if (editor == null || !editor.isCellEditable(e)) {
+                return false;
+            }
+            if (!table.editCellAt(row, col, e)) {
+                return false;
+            }
+            repostPress(e);
+            return true;
+        }
+
+        private boolean isPlainCell(int row, int col) {
+            int modelRow = table.toModelRow(row);
+            int modelCol = table.toModelColumn(col);
+            if (modelRow < 0 || modelCol < 0) {
+                return false;
+            }
+            CellStructureModel model = table.getStructureModel();
+            return model.getMergeAt(modelRow, modelCol) == null
+                    && model.getCellNode(modelRow, modelCol).isLeaf();
+        }
+
+        private void repostPress(MouseEvent e) {
+            Component editorComp = table.getEditorComponent();
+            if (editorComp == null) {
+                return;
+            }
+            Point p = SwingUtilities.convertPoint(table, e.getPoint(), editorComp);
+            Component target = SwingUtilities.getDeepestComponentAt(editorComp, p.x, p.y);
+            if (target == null) {
+                return;
+            }
+            target.dispatchEvent(SwingUtilities.convertMouseEvent(table, e, target));
+            dispatchComponent = target;
+        }
+
     }
 
     /**
@@ -1893,11 +1978,11 @@ public class HBasicTableUI extends BasicTableUI {
             table.setResizeColIndex(-1);
             switch (table.getInteractionMode()) {
                 case HTable.MODE_DRAW ->
-                    table.setCursor(Cursor.getPredefinedCursor(Cursor.CROSSHAIR_CURSOR));
+                        table.setCursor(Cursor.getPredefinedCursor(Cursor.CROSSHAIR_CURSOR));
                 case HTable.MODE_ERASE ->
-                    table.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                        table.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
                 default ->
-                    table.setCursor(Cursor.getDefaultCursor());
+                        table.setCursor(Cursor.getDefaultCursor());
             }
         }
 
@@ -2209,11 +2294,11 @@ public class HBasicTableUI extends BasicTableUI {
         int modelCol = table.toModelColumn(viewCol);
         switch (current) {
             case UNSORTED ->
-                table.sortByColumn(modelCol, SortOrder.ASCENDING);
+                    table.sortByColumn(modelCol, SortOrder.ASCENDING);
             case ASCENDING ->
-                table.sortByColumn(modelCol, SortOrder.DESCENDING);
+                    table.sortByColumn(modelCol, SortOrder.DESCENDING);
             case DESCENDING ->
-                table.clearSort();
+                    table.clearSort();
         }
     }
 

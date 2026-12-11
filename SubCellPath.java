@@ -27,6 +27,8 @@ public final class SubCellPath {
 
     /**
      * Chemin du fils FIRST (second = false) ou SECOND (second = true).
+     * @param second
+     * @return 
      */
     public SubCellPath child(boolean second) {
         boolean[] next = Arrays.copyOf(steps, steps.length + 1);

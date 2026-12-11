@@ -1,6 +1,5 @@
 package hsupertable.model.structure;
 
-import hsupertable.model.structure.CellStructureEvent;
 import java.util.EventListener;
 
 /**
@@ -9,6 +8,5 @@ import java.util.EventListener;
  * natifs de Swing, ne les remplace pas.
  */
 public interface CellStructureListener extends EventListener {
-
     void structureChanged(CellStructureEvent e);
 }
