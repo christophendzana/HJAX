@@ -23,6 +23,7 @@ import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.JTableHeader;
 import javax.swing.table.TableCellEditor;
 import javax.swing.table.TableCellRenderer;
+import javax.swing.text.JTextComponent;
 import java.awt.*;
 import java.awt.event.*;
 import java.awt.geom.AffineTransform;
@@ -524,9 +525,6 @@ public class HBasicTableUI extends BasicTableUI {
             }
         }
 
-        // Superpositions de sélection
-        paintSelectionOverlays(g2, t);
-
         // Indicateur de focus sur la ou la sous cellule active
         if (t.getFocusedInternalCell() == null) {
             paintFocusIndicator(g2, t);
@@ -790,23 +788,7 @@ public class HBasicTableUI extends BasicTableUI {
     // =========================================================================
     // SUPERPOSITIONS ET FOCUS
     // =========================================================================
-    /**
-     * Dessine une superposition semi-transparente sur les lignes sélectionnées.
-     */
-    private void paintSelectionOverlays(Graphics2D g2, HTable t) {
-        for (Integer selectedRow : t.getRowsSelected()) {
-            if (selectedRow < 0 || selectedRow >= t.getRowCount()) {
-                continue;
-            }
-            Rectangle first = t.getCellRect(selectedRow, 0, true);
-            int totalW = 0;
-            for (int c = 0; c < t.getColumnCount(); c++) {
-                totalW += t.getColumnModel().getColumn(c).getWidth();
-            }
-            g2.setColor(new Color(59, 130, 246, OVERLAY_ALPHA));
-            g2.fillRect(first.x, first.y, totalW, first.height);
-        }
-    }
+
 
     /**
      * Dessine un liseré coloré autour de la cellule en focus. On le dessine en
@@ -1099,7 +1081,7 @@ public class HBasicTableUI extends BasicTableUI {
                 return style != null ? style.getHoverBackground()
                         : new Color(13, 110, 253, 20);
             }
-            if (t.hasSelection() && t.getSelection().contains(row, col)) {
+            if (t.isCellSelected(row, col)) {
                 return style != null
                         ? new Color(
                         style.getSelectionBackground().getRed(),
@@ -1108,10 +1090,7 @@ public class HBasicTableUI extends BasicTableUI {
                         70)
                         : new Color(13, 110, 253, 70);
             }
-            if (t.getRowsSelected().contains(row)) {
-                return style != null ? style.getSelectionBackground()
-                        : new Color(13, 110, 253, 30);
-            }
+
             return null;
         }
     }
@@ -1816,6 +1795,9 @@ public class HBasicTableUI extends BasicTableUI {
             }
             Component comp = editor.getTableCellEditorComponent(table, table.getInternalCellValue(hit), false, row, col);
             comp.setBounds(hitBounds);
+            if (comp instanceof JTextComponent field) {
+                table.beginAutoComplete(field, hit.row, hit.col);
+            }
 
             // Câblage manuel pour les sous cellules qui n'est nativement pas gérer par editCellAt,
             // donc aucune correspondance Échap/Entrée n'existe pour lui nativement.
@@ -1859,6 +1841,9 @@ public class HBasicTableUI extends BasicTableUI {
 
         private void endSubCellEdit() {
             if (activeSubCellEditorComponent != null) {
+                if (activeSubCellEditorComponent instanceof JTextComponent field) {
+                    table.endAutoComplete(field);
+                }
                 table.remove(activeSubCellEditorComponent);
             }
             activeSubCellEditorComponent = null;
@@ -2186,20 +2171,15 @@ public class HBasicTableUI extends BasicTableUI {
         }
 
         public void ensureAnchorFor(int row, int col) {
-            HTable.CellRange sel = table.getSelection();
-            if (sel == null || !sel.contains(row, col)) {
+            if (!table.isCellSelected(row, col)) {
                 table.changeSelection(row, col, false, false);
             }
         }
 
         public void deleteSelectedRows() {
-            if (!table.hasSelection()) {
+            int[] rows = table.getSelectedRowsArray();
+            if (rows.length == 0) {
                 return;
-            }
-            HTable.CellRange sel = table.getSelection();
-            int[] rows = new int[sel.rowEnd - sel.rowStart + 1];
-            for (int i = 0; i < rows.length; i++) {
-                rows[i] = sel.rowStart + i;
             }
             table.deleteRows(rows);
             table.setSelection(null);

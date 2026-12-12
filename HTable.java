@@ -6,6 +6,7 @@ import hsupertable.geometry.TableGeometry.InternalCellHit;
 import hsupertable.geometry.TableStructureIntegrity;
 import hsupertable.menu.*;
 import hsupertable.model.*;
+import hsupertable.model.selection.CellRange;
 import hsupertable.model.selection.CellSelectionModel;
 import hsupertable.model.structure.CellNode;
 import hsupertable.model.structure.CellStructureEvent;
@@ -19,6 +20,7 @@ import hsupertable.view.HCheckBoxEditor;
 import javax.swing.*;
 import javax.swing.event.*;
 import javax.swing.table.*;
+import javax.swing.text.JTextComponent;
 import java.awt.*;
 import java.awt.event.FocusAdapter;
 import java.awt.event.FocusEvent;
@@ -216,6 +218,10 @@ public class HTable extends JTable {
 
     private boolean sortingEnabled = true;
 
+    // Complétion automatique des éditeurs texte (active partout pour l'instant)
+    private boolean autoCompleteEnabled = true;
+    private SuggestionScope suggestionScope = SuggestionScope.BOTH;
+
     // CONSTRUCTEURS
     public HTable() {
         this(new HDefaultTableModel());
@@ -305,6 +311,7 @@ public class HTable extends JTable {
             @Override
             public void columnMoved(TableColumnModelEvent e) {
                 if (e.getFromIndex() != e.getToIndex()) {
+                    cellSelectionModel.clearSelection();
                     TableStructureIntegrity.enforceColumnAdjacency(HTable.this);
                     refreshUI();
                 }
@@ -312,10 +319,12 @@ public class HTable extends JTable {
 
             @Override
             public void columnAdded(TableColumnModelEvent e) {
+                cellSelectionModel.clearSelection();
             }
 
             @Override
             public void columnRemoved(TableColumnModelEvent e) {
+                cellSelectionModel.clearSelection();
             }
 
             @Override
@@ -688,6 +697,42 @@ public class HTable extends JTable {
     }
 
     // ── Sélection de zone ────────────────────────────────────────────────────────
+
+    @Override
+    public void changeSelection(int rowIndex, int columnIndex, boolean toggle, boolean extend) {
+        if (cellSelectionModel == null) {
+            super.changeSelection(rowIndex, columnIndex, toggle, extend);
+            return;
+        }
+        if (rowIndex < 0 || rowIndex >= getRowCount()
+                || columnIndex < 0 || columnIndex >= getColumnCount()) {
+            return;
+        }
+        if (toggle && extend) {
+            cellSelectionModel.addRangeTo(rowIndex, columnIndex);
+        } else if (toggle) {
+            cellSelectionModel.addCell(rowIndex, columnIndex);
+        } else if (extend) {
+            cellSelectionModel.extendTo(rowIndex, columnIndex);
+        } else {
+            cellSelectionModel.select(rowIndex, columnIndex);
+        }
+        if (getAutoscrolls()) {
+            Rectangle cellRect = getCellRect(rowIndex, columnIndex, false);
+            if (cellRect != null) {
+                scrollRectToVisible(cellRect);
+            }
+        }
+        repaint();
+    }
+
+    @Override
+    public boolean isCellSelected(int row, int column) {
+        return cellSelectionModel != null
+                ? cellSelectionModel.isCellSelected(row, column)
+                : super.isCellSelected(row, column);
+    }
+
     /**
      * Définit la sélection courante. Appelé par HTableController. Passer null
      * pour effacer la sélection.
@@ -698,8 +743,7 @@ public class HTable extends JTable {
             refreshUI();
             return;
         }
-        getSelectionModel().setSelectionInterval(range.rowStart, range.rowEnd);
-        getColumnModel().getSelectionModel().setSelectionInterval(range.colStart, range.colEnd);
+        cellSelectionModel.setRange(range);
         refreshUI();
     }
 
@@ -740,12 +784,7 @@ public class HTable extends JTable {
         if (!hasSelection()) {
             return;
         }
-        CellRange sel = getSelection();
-        for (int r = sel.rowStart; r <= sel.rowEnd; r++) {
-            for (int c = sel.colStart; c <= sel.colEnd; c++) {
-                withStyle(r, c, change);
-            }
-        }
+        forEachSelectedCell((r, c) -> withStyle(r, c, change));
         refreshUI();
     }
 
@@ -813,6 +852,9 @@ public class HTable extends JTable {
      * chevauchement partiel d'une fusion existante.
      */
     public boolean canMergeSelection() {
+        if (cellSelectionModel.getRanges().size() != 1) {
+            return false;
+        }
         CellRange sel = getSelection();
         if (sel == null || sel.isSingleCell()) {
             return false;
@@ -845,18 +887,15 @@ public class HTable extends JTable {
         if (!hasSelection() || style == null) {
             return;
         }
-        CellRange sel = getSelection();
-        for (int r = sel.rowStart; r <= sel.rowEnd; r++) {
-            final Color background = (r % 2 == 0)
+        forEachSelectedCell((r, c) -> {
+            Color background = (r % 2 == 0)
                     ? style.getCellBackground()
                     : style.getCellAlternateBackground();
-            for (int c = sel.colStart; c <= sel.colEnd; c++) {
-                withStyle(r, c, s -> {
-                    s.setBackground(background);
-                    s.setForeground(style.getCellForeground());
-                });
-            }
-        }
+            withStyle(r, c, s -> {
+                s.setBackground(background);
+                s.setForeground(style.getCellForeground());
+            });
+        });
         refreshUI();
     }
 
@@ -1188,6 +1227,7 @@ public class HTable extends JTable {
         Object value = getInternalCellValue(hit);
 
         internalEditor.setText(value != null ? value.toString() : "");
+        beginAutoComplete(internalEditor, hit.row, hit.col); // portée de la cellule parente
 
         internalEditor.setVisible(true);
 
@@ -1205,6 +1245,7 @@ public class HTable extends JTable {
         // focusLost, qui rappelle cette méthode.
         InternalCellHit hit = editingInternalCell;
         editingInternalCell = null;
+        endAutoComplete(internalEditor);
 
         if (hit != null) {
             setInternalCellValue(hit, internalEditor.getText());
@@ -2354,8 +2395,12 @@ public class HTable extends JTable {
 
     @Override
     public void clearSelection() {
-        getSelectionModel().clearSelection();
-        getColumnModel().getSelectionModel().clearSelection();
+        if (cellSelectionModel != null) {
+            cellSelectionModel.clearSelection();
+        } else {
+            getSelectionModel().clearSelection();
+            getColumnModel().getSelectionModel().clearSelection();
+        }
         refreshUI();
     }
 
@@ -2370,6 +2415,7 @@ public class HTable extends JTable {
             sorter.addRowSorterListener(e -> {
                 if (e.getType() == RowSorterEvent.Type.SORT_ORDER_CHANGED) {
                     TableStructureIntegrity.invalidateAllMergesOnSort(this);
+                    cellSelectionModel.clearSelection();
                     refreshUI();
                 }
             });
@@ -2681,14 +2727,7 @@ public class HTable extends JTable {
      * Ne fait rien s'il n'y a pas de sélection.
      */
     private void forEachSelectedCell(BiConsumer<Integer, Integer> action) {
-        if (!hasSelection()) {
-            return;
-        }
-        for (int row : cellSelectionModel.getSelectedRows()) {
-            for (int col : cellSelectionModel.getSelectedColumns()) {
-                action.accept(row, col);
-            }
-        }
+        cellSelectionModel.forEachSelectedCell(action);
     }
 
     /**
@@ -3051,40 +3090,10 @@ public class HTable extends JTable {
      * Représente une zone rectangulaire sélectionnée. Toujours normalisée :
      * rowStart <= rowEnd, colStart <= colEnd.
      */
-    public static class CellRange {
 
-        public final int rowStart, colStart, rowEnd, colEnd;
 
-        public CellRange(int r1, int c1, int r2, int c2) {
-            this.rowStart = Math.min(r1, r2);
-            this.colStart = Math.min(c1, c2);
-            this.rowEnd = Math.max(r1, r2);
-            this.colEnd = Math.max(c1, c2);
-        }
-
-        public boolean isSingleCell() {
-            return rowStart == rowEnd && colStart == colEnd;
-        }
-
-        public boolean contains(int r, int c) {
-            return r >= rowStart && r <= rowEnd
-                    && c >= colStart && c <= colEnd;
-        }
-
-        public int rowCount() {
-            return rowEnd - rowStart + 1;
-        }
-
-        public int colCount() {
-            return colEnd - colStart + 1;
-        }
-
-        @Override
-        public String toString() {
-            return "CellRange[(" + rowStart + "," + colStart + ")→("
-                    + rowEnd + "," + colEnd + ")]";
-        }
-    }
+    /** Provenance des suggestions : même colonne, même ligne, ou les deux. */
+    public enum SuggestionScope { COLUMN, ROW, BOTH }
 
     /**
      * Vrai si une sous-cellule interne est actuellement focusée. Utilisé par
@@ -3152,15 +3161,30 @@ public class HTable extends JTable {
     @Override
     public void tableChanged(TableModelEvent e) {
         super.tableChanged(e);
+
+         /**
+          *
+         * effacer la sélection quand la structure change
+         */
+        if (cellSelectionModel != null
+                && (e == null
+                || e.getType() != TableModelEvent.UPDATE
+                || e.getFirstRow() == TableModelEvent.HEADER_ROW
+                || e.getLastRow() == Integer.MAX_VALUE)) {
+            cellSelectionModel.clearSelection();
+        }
+
         if (structureModel == null || adjustingStructure) {
             return;
         }
+
         if (e == null || e.getFirstRow() == TableModelEvent.HEADER_ROW) {
             if (autoCreateStructureFromModel) {
                 structureModel.clear();
             }
             return;
         }
+
         switch (e.getType()) {
             case TableModelEvent.INSERT ->
                     structureModel.rowsInserted(e.getFirstRow(), e.getLastRow());
@@ -3367,6 +3391,132 @@ public class HTable extends JTable {
     public boolean isSortingEnabled() {
         return sortingEnabled;
     }
+
+    // ── COMPLÉTION AUTOMATIQUE ───────────────────────────────────────────────
+
+    /** Active ou désactive la complétion sur tout le tableau. */
+    public void setAutoCompleteEnabled(boolean enabled) {
+        this.autoCompleteEnabled = enabled;
+    }
+
+    public boolean isAutoCompleteEnabled() {
+        return autoCompleteEnabled;
+    }
+
+    /** Choisit d'où viennent les suggestions : colonne, ligne ou les deux. */
+    public void setSuggestionScope(SuggestionScope scope) {
+        this.suggestionScope = Objects.requireNonNull(scope);
+    }
+
+    public SuggestionScope getSuggestionScope() {
+        return suggestionScope;
+    }
+
+    /**
+     * Branche la complétion sur un champ d'édition de la cellule modèle
+     * (modelRow, modelCol). Public car appelé aussi par HBasicTableUI.
+     */
+    public void beginAutoComplete(JTextComponent field, int modelRow, int modelCol) {
+        if (!autoCompleteEnabled || modelRow < 0 || modelCol < 0) {
+            return;
+        }
+        AutoComplete.install(field).begin(() -> collectSuggestions(modelRow, modelCol));
+    }
+
+    /** Termine la session de complétion de ce champ (sans effet s'il n'en a pas). */
+    public void endAutoComplete(JTextComponent field) {
+        AutoComplete completer = AutoComplete.of(field);
+        if (completer != null) {
+            completer.end();
+        }
+    }
+
+    /**
+     * Textes candidats pour la cellule modèle (modelRow, modelCol). Pour une
+     * fusion, la portée couvre toutes les lignes et colonnes qu'elle touche.
+     */
+    private Collection<String> collectSuggestions(int modelRow, int modelCol) {
+        MergeRegion region = getStructureModel().getMergeAt(modelRow, modelCol);
+        int firstRow = region != null ? region.originRow : modelRow;
+        int lastRow = region != null ? region.lastRow() : modelRow;
+        int firstCol = region != null ? region.originCol : modelCol;
+        int lastCol = region != null ? region.lastCol() : modelCol;
+
+        int rows = getModel().getRowCount();
+        int cols = getModel().getColumnCount();
+        Set<String> out = new LinkedHashSet<>();
+
+        if (suggestionScope != SuggestionScope.ROW) {
+            for (int c = firstCol; c <= lastCol; c++) {
+                for (int r = 0; r < rows; r++) {
+                    collectCellTexts(r, c, out);
+                }
+            }
+        }
+        if (suggestionScope != SuggestionScope.COLUMN) {
+            for (int r = firstRow; r <= lastRow; r++) {
+                for (int c = 0; c < cols; c++) {
+                    collectCellTexts(r, c, out);
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Ajoute les textes d'une cellule (ses feuilles si elle est subdivisée). */
+    private void collectCellTexts(int row, int col, Set<String> out) {
+        if (getStructureModel().isAbsorbed(row, col)) {
+            return; // case absorbée par une fusion : sa valeur n'est plus affichée
+        }
+        CellNode root = getStructureModel().getCellNode(row, col);
+        if (root.isLeaf()) {
+            addSuggestion(getModel().getValueAt(row, col), out);
+        } else {
+            collectLeafTexts(root, out);
+        }
+    }
+
+    /** Parcourt l'arbre de subdivision et collecte la valeur de chaque feuille. */
+    private void collectLeafTexts(CellNode node, Set<String> out) {
+        if (node.isLeaf()) {
+            addSuggestion(node.getValue(), out);
+            return;
+        }
+        collectLeafTexts(node.getFirst(), out);
+        collectLeafTexts(node.getSecond(), out);
+    }
+
+    /** Retient une valeur comme suggestion (on écarte le vide, les icônes et les booléens). */
+    private void addSuggestion(Object value, Set<String> out) {
+        if (value == null || value instanceof Icon || value instanceof Boolean) {
+            return;
+        }
+        String text = value.toString().trim();
+        if (!text.isEmpty()) {
+            out.add(text);
+        }
+    }
+
+    /** Branche la complétion dès qu'un éditeur texte est préparé. */
+    @Override
+    public Component prepareEditor(TableCellEditor editor, int row, int column) {
+        Component comp = super.prepareEditor(editor, row, column);
+        if (comp instanceof JTextComponent field) {
+            beginAutoComplete(field, toModelRow(row), toModelColumn(column));
+        }
+        return comp;
+    }
+
+    /** Referme la session de complétion avec l'éditeur. */
+    @Override
+    public void removeEditor() {
+        if (getEditorComponent() instanceof JTextComponent field) {
+            endAutoComplete(field);
+        }
+        super.removeEditor();
+    }
+
+
 
     //Etat de tri d'une colonne
     public SortOrder getViewColumnSortOrder(int viewCol) {
