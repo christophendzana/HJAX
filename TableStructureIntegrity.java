@@ -4,7 +4,9 @@ import hsupertable.HTable;
 import hsupertable.model.MergeRegion;
 import hsupertable.model.SubCellPath;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 /**
  * Garantit que les fusions restent cohérentes avec l'ordre VISUEL des lignes
@@ -48,6 +50,58 @@ public class TableStructureIntegrity {
                 breakMerge(t, region);
             }
         }
+    }
+
+    /**
+     * Plage VUE [début, fin] (inclusive) du bloc de colonnes solidaires qui
+     * contient viewCol : les colonnes reliées entre elles par des fusions de
+     * plus d'une colonne, par transitivité. Une colonne sans fusion horizontale
+     * forme un bloc de taille 1. Un bloc doit se déplacer d'un seul tenant pour
+     * que ses fusions survivent au drag & drop d'en-tête.
+     */
+    public static int[] getColumnBlockRange(HTable t, int viewCol) {
+        List<int[]> viewSpans = new ArrayList<>();
+        for (MergeRegion region : t.getStructureModel().getMergeRegions()) {
+            if (region.colSpan <= 1) {
+                continue; // fusion purement verticale : elle ne lie aucune autre colonne
+            }
+            int min = Integer.MAX_VALUE;
+            int max = Integer.MIN_VALUE;
+            for (int i = 0; i < region.colSpan; i++) {
+                int viewIndex = t.convertColumnIndexToView(region.originCol + i);
+                if (viewIndex >= 0) {
+                    min = Math.min(min, viewIndex);
+                    max = Math.max(max, viewIndex);
+                }
+            }
+            if (min <= max) {
+                viewSpans.add(new int[]{min, max});
+            }
+        }
+        return growRange(viewSpans, viewCol);
+    }
+
+    /**
+     * Agrandit la plage {viewCol, viewCol} tant qu'une fusion (plage vue
+     * [min, max]) la chevauche : c'est la fermeture transitive des liens entre
+     * colonnes. Séparée de getColumnBlockRange pour ne dépendre d'aucun tableau.
+     */
+    static int[] growRange(List<int[]> viewSpans, int viewCol) {
+        int start = viewCol;
+        int end = viewCol;
+        boolean grown = true;
+        while (grown) {
+            grown = false;
+            for (int[] span : viewSpans) {
+                boolean overlaps = span[1] >= start && span[0] <= end;
+                if (overlaps && (span[0] < start || span[1] > end)) {
+                    start = Math.min(start, span[0]);
+                    end = Math.max(end, span[1]);
+                    grown = true;
+                }
+            }
+        }
+        return new int[]{start, end};
     }
 
     /**

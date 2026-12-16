@@ -3,6 +3,7 @@ package hsupertable.view;
 import hsupertable.HTable;
 import hsupertable.geometry.TableGeometry;
 import hsupertable.geometry.TableGeometry.InternalCellHit;
+import hsupertable.geometry.TableStructureIntegrity;
 import hsupertable.menu.HeaderContext;
 import hsupertable.menu.TableContext;
 import hsupertable.model.CellStyle;
@@ -19,10 +20,7 @@ import javax.swing.plaf.ActionMapUIResource;
 import javax.swing.plaf.InputMapUIResource;
 import javax.swing.plaf.UIResource;
 import javax.swing.plaf.basic.BasicTableUI;
-import javax.swing.table.DefaultTableCellRenderer;
-import javax.swing.table.JTableHeader;
-import javax.swing.table.TableCellEditor;
-import javax.swing.table.TableCellRenderer;
+import javax.swing.table.*;
 import javax.swing.text.JTextComponent;
 import java.awt.*;
 import java.awt.event.*;
@@ -47,6 +45,10 @@ public class HBasicTableUI extends BasicTableUI {
     protected ResizeHandler resizeHandler;
     protected InternalCellHandler internalCellHandler;
     protected HeaderHandler headerHandler;
+
+    /** Contrôleur du glisser-déposer des colonnes (blocs de colonnes fusionnées). */
+    protected ColumnDragHandler columnDragHandler;
+
     protected MouseInputListener mouseInputListener;
     protected FocusListener focusListener;
 
@@ -83,8 +85,7 @@ public class HBasicTableUI extends BasicTableUI {
             HTableStyle style = t.getTableStyle();
 
             // ── Récupération du HeaderStyle de cette colonne ──────────────────
-            // Si aucun style custom n'existe, on utilise les valeurs du style global
-            HeaderStyle hs = t.headerStyles.get(column);
+            HeaderStyle hs = t.findHeaderStyle(column).orElse(null);
 
             // ── Couleur de fond ───────────────────────────────────────────────
             // Priorité : HeaderStyle custom > style global
@@ -111,16 +112,14 @@ public class HBasicTableUI extends BasicTableUI {
             setFont(font);
 
             // ── Alignement ────────────────────────────────────────────────────
-            // Priorité : HeaderStyle custom > columnHeaderAlignments > LEFT
-            int align = (hs != null)
-                    ? hs.getHorizontalAlignment()
-                    : t.getColumnHeaderAlignment(column);
-            setHorizontalAlignment(align);
+            // Un seul stockage : le HeaderStyle (LEFT par défaut)
+            int align = t.getColumnHeaderAlignment(column);
 
             // ── Bordure basse ─────────────────────────────────────────────────
             Color borderColor = (style != null)
                     ? style.getHeaderForeground().darker()
                     : Color.DARK_GRAY;
+
             setBorder(BorderFactory.createCompoundBorder(
                     BorderFactory.createMatteBorder(0, 0, 2, 0, borderColor),
                     BorderFactory.createEmptyBorder(10, CELL_PADDING_H, 10,
@@ -270,7 +269,8 @@ public class HBasicTableUI extends BasicTableUI {
                 header.setForeground(style.getHeaderForeground());
                 header.setFont(style.getHeaderFont());
             }
-            header.setReorderingAllowed(true);
+            // Le drag natif est remplacé par ColumnDragHandler (déplacement par blocs)
+            header.setReorderingAllowed(false);
             header.setDefaultRenderer(new ModernHeaderRenderer());
         }
 
@@ -305,6 +305,7 @@ public class HBasicTableUI extends BasicTableUI {
         resizeHandler = createResizeHandler(table);
         internalCellHandler = createInternalCellHandler(table);
         headerHandler = createHeaderHandler(table);
+        columnDragHandler = createColumnDragHandler(table);
 
         mouseInputListener = createMouseInputListener();
         table.addMouseListener(mouseInputListener);
@@ -316,6 +317,7 @@ public class HBasicTableUI extends BasicTableUI {
         JTableHeader header = table.getTableHeader();
         if (header != null) {
             headerHandler.install(header);
+            columnDragHandler.install(header);
         }
     }
 
@@ -333,12 +335,16 @@ public class HBasicTableUI extends BasicTableUI {
         JTableHeader header = table.getTableHeader();
         if (header != null && headerHandler != null) {
             headerHandler.dispose(header);
+            if (header != null && columnDragHandler != null) {
+                columnDragHandler.dispose(header);
+            }
         }
 
         selectionHandler = null;
         resizeHandler = null;
         internalCellHandler = null;
         headerHandler = null;
+        columnDragHandler = null;
     }
 
     protected SelectionHandler createSelectionHandler(HTable t) {
@@ -355,6 +361,11 @@ public class HBasicTableUI extends BasicTableUI {
 
     protected HeaderHandler createHeaderHandler(HTable t) {
         return new HeaderHandler(t);
+    }
+
+    /** Fabrique du contrôleur de déplacement des colonnes (surchargeable). */
+    protected ColumnDragHandler createColumnDragHandler(HTable t) {
+        return new ColumnDragHandler(t);
     }
 
     @Override
@@ -1041,11 +1052,6 @@ public class HBasicTableUI extends BasicTableUI {
                 return cModel.getBackground();
             }
 
-            Color rowBg = t.getRowBackground(row);
-            if (rowBg != null) {
-                return rowBg;
-            }
-
             if (style == null) {
                 return Color.WHITE;
             }
@@ -1373,6 +1379,266 @@ public class HBasicTableUI extends BasicTableUI {
             return false;
         }
     }
+
+
+    // =========================================================================
+    // DÉPLACEMENT DES COLONNES PAR DRAG & DROP (blocs de colonnes fusionnées)
+    // =========================================================================
+    /**
+     * Réordonnancement des colonnes par glisser-déposer sur l'en-tête. Remplace
+     * le drag natif de JTableHeader (désactivé dans installDefaults) : l'unité
+     * déplacée est un BLOC de colonnes solidaires (reliées par des fusions) ou
+     * une colonne seule (bloc de taille 1). L'en-tête du bloc flotte sous la
+     * souris ; dès que le décalage dépasse la moitié de l'unité voisine, cette
+     * dernière change de côté d'un seul coup, comme avec le drag natif. Un bloc
+     * voisin traverse donc toujours entier : aucune fusion n'est jamais coupée.
+     */
+    public class ColumnDragHandler extends MouseAdapter {
+
+        /** Tableau dont on réordonne les colonnes. */
+        private final HTable table;
+
+        /** Calque transparent posé sur l'en-tête, où flotte le bloc déplacé. */
+        private final ColumnDragOverlay overlay = new ColumnDragOverlay();
+
+        /** Vrai entre l'appui et le relâchement d'un clic gauche exploitable. */
+        private boolean pressed;
+
+        /** Vrai dès que la souris a bougé après l'appui : le bloc flotte. */
+        private boolean dragging;
+
+        /** Début de la plage VUE du bloc déplacé (inclus). */
+        private int blockStart;
+
+        /** Fin de la plage VUE du bloc déplacé (incluse). */
+        private int blockEnd;
+
+        /** Abscisse de référence : le décalage du bloc vaut souris - grabX. */
+        private int grabX;
+
+        /** Décalage visuel courant du bloc par rapport à son emplacement (px). */
+        private int distance;
+
+        public ColumnDragHandler(HTable table) {
+            this.table = table;
+        }
+
+        /** Branche le contrôleur et son calque sur l'en-tête. */
+        public void install(JTableHeader header) {
+            header.addMouseListener(this);
+            header.addMouseMotionListener(this);
+            header.add(overlay);
+        }
+
+        /** Débranche le contrôleur et retire son calque de l'en-tête. */
+        public void dispose(JTableHeader header) {
+            header.removeMouseListener(this);
+            header.removeMouseMotionListener(this);
+            header.remove(overlay);
+        }
+
+        /**
+         * Prépare un éventuel drag : on ignore les appuis sur la zone de
+         * redimensionnement et sur l'icône de tri, qui ont leur propre logique.
+         */
+        @Override
+        public void mousePressed(MouseEvent e) {
+            pressed = false;
+            dragging = false;
+            JTableHeader header = table.getTableHeader();
+            if (!table.isColumnReorderingAllowed() || !header.isEnabled()
+                    || !SwingUtilities.isLeftMouseButton(e)) {
+                return;
+            }
+            if (headerHandler != null && headerHandler.isNearColumnHeaderBorder(e.getPoint())) {
+                return;
+            }
+            int col = header.columnAtPoint(e.getPoint());
+            if (col < 0 || isInSortIconZone(e.getPoint(), col)) {
+                return;
+            }
+            int[] block = TableStructureIntegrity.getColumnBlockRange(table, col);
+            blockStart = block[0];
+            blockEnd = block[1];
+            grabX = e.getX();
+            distance = 0;
+            pressed = true;
+        }
+
+        /**
+         * Fait suivre le bloc à la souris, et échange le bloc avec ses voisins
+         * tant que le décalage dépasse la moitié de leur largeur.
+         */
+        @Override
+        public void mouseDragged(MouseEvent e) {
+            if (!pressed) {
+                return;
+            }
+            JTableHeader header = table.getTableHeader();
+            dragging = true;
+            distance = e.getX() - grabX;
+            // Plusieurs échanges possibles si la souris a filé d'un coup
+            while (swapWithNeighborIfNeeded(header)) {
+                // chaque passage avance le bloc : la boucle se termine au bord du tableau
+            }
+            distance = clampDistance(header, distance);
+            overlay.refresh(header);
+        }
+
+        /** Fin du drag : le bloc se pose dans son emplacement actuel. */
+        @Override
+        public void mouseReleased(MouseEvent e) {
+            if (dragging) {
+                dragging = false;
+                overlay.setVisible(false);
+                table.getTableHeader().repaint();
+            }
+            pressed = false;
+        }
+
+        /**
+         * Échange le bloc avec l'unité voisine (colonne seule ou bloc entier)
+         * si le décalage dépasse la moitié de sa largeur. Recale ensuite le
+         * point de saisie pour que le bloc reste sous la souris.
+         *
+         * @return vrai si un échange a eu lieu
+         */
+        private boolean swapWithNeighborIfNeeded(JTableHeader header) {
+            int dir = Integer.signum(distance); // sens à l'écran : -1 gauche, +1 droite
+            if (dir == 0) {
+                return false;
+            }
+            boolean leftToRight = header.getComponentOrientation().isLeftToRight();
+            int step = leftToRight ? dir : -dir; // sens en indices vue
+            int neighbor = step > 0 ? blockEnd + 1 : blockStart - 1;
+            if (neighbor < 0 || neighbor >= table.getColumnCount()) {
+                return false;
+            }
+            int[] unit = TableStructureIntegrity.getColumnBlockRange(table, neighbor);
+            if (unit[1] >= blockStart && unit[0] <= blockEnd) {
+                return false; // plages incohérentes : on ne touche à rien
+            }
+            int unitWidth = widthOf(unit[0], unit[1]);
+            if (Math.abs(distance) <= unitWidth / 2) {
+                return false;
+            }
+            moveUnitAcrossBlock(unit, step);
+            grabX += dir * unitWidth;
+            distance -= dir * unitWidth;
+            return true;
+        }
+
+        /**
+         * Fait passer l'unité voisine de l'autre côté du bloc, en une seule
+         * opération atomique (voir HTable.runColumnReorder), puis met à jour la
+         * plage du bloc.
+         *
+         * @param unit plage VUE de l'unité voisine
+         * @param step sens du voisin en indices vue (+1 : après le bloc)
+         */
+        private void moveUnitAcrossBlock(int[] unit, int step) {
+            TableColumnModel columnModel = table.getColumnModel();
+            int count = unit[1] - unit[0] + 1;
+            int start = blockStart;
+            int end = blockEnd;
+            table.runColumnReorder(() -> {
+                for (int i = 0; i < count; i++) {
+                    if (step > 0) {
+                        // voisin à droite : ses colonnes passent devant le bloc, dans l'ordre
+                        columnModel.moveColumn(unit[0] + i, start + i);
+                    } else {
+                        // voisin à gauche : ses colonnes passent derrière le bloc, en partant de la dernière
+                        columnModel.moveColumn(unit[1] - i, end - i);
+                    }
+                }
+            });
+            blockStart += step * count;
+            blockEnd += step * count;
+        }
+
+        /** Largeur cumulée des colonnes VUE de a à b (incluses). */
+        private int widthOf(int a, int b) {
+            TableColumnModel columnModel = table.getColumnModel();
+            int width = 0;
+            for (int c = a; c <= b; c++) {
+                width += columnModel.getColumn(c).getWidth();
+            }
+            return width;
+        }
+
+        /** Emplacement du bloc dans l'en-tête (indépendant du sens d'écriture). */
+        private Rectangle slotRect(JTableHeader header) {
+            return header.getHeaderRect(blockStart).union(header.getHeaderRect(blockEnd));
+        }
+
+        /** Garde le bloc entre les bords gauche et droit de l'ensemble des colonnes. */
+        private int clampDistance(JTableHeader header, int value) {
+            Rectangle slot = slotRect(header);
+            Rectangle all = header.getHeaderRect(0)
+                    .union(header.getHeaderRect(table.getColumnCount() - 1));
+            int min = all.x - slot.x;
+            int max = (all.x + all.width) - (slot.x + slot.width);
+            return Math.max(min, Math.min(max, value));
+        }
+
+        /**
+         * Calque transparent à la souris, qui efface l'emplacement libéré par le
+         * bloc et peint ses en-têtes décalés de la distance de drag.
+         */
+        private class ColumnDragOverlay extends JComponent {
+
+            /** Sert à peindre les composants de rendu d'en-tête. */
+            private final CellRendererPane rendererPane = new CellRendererPane();
+
+            ColumnDragOverlay() {
+                setOpaque(false);
+                setVisible(false);
+                add(rendererPane);
+            }
+
+            /** Laisse passer tous les événements souris vers l'en-tête. */
+            @Override
+            public boolean contains(int x, int y) {
+                return false;
+            }
+
+            /** Recale le calque sur l'en-tête, l'affiche et demande un repaint. */
+            void refresh(JTableHeader header) {
+                setBounds(0, 0, header.getWidth(), header.getHeight());
+                setVisible(true);
+                repaint();
+            }
+
+            @Override
+            protected void paintComponent(Graphics g) {
+                if (!dragging) {
+                    return;
+                }
+                JTableHeader header = table.getTableHeader();
+                TableColumnModel columnModel = table.getColumnModel();
+                Graphics2D g2 = (Graphics2D) g.create();
+
+                // Emplacement libéré : fond d'en-tête, comme le drag natif
+                Rectangle slot = slotRect(header);
+                g2.setColor(header.getBackground());
+                g2.fillRect(slot.x, slot.y, slot.width, slot.height);
+
+                // En-têtes du bloc, décalés de la distance de drag
+                for (int c = blockStart; c <= blockEnd; c++) {
+                    TableColumn column = columnModel.getColumn(c);
+                    TableCellRenderer renderer = column.getHeaderRenderer() != null
+                            ? column.getHeaderRenderer() : header.getDefaultRenderer();
+                    Component cell = renderer.getTableCellRendererComponent(
+                            table, column.getHeaderValue(), false, false, -1, c);
+                    Rectangle r = header.getHeaderRect(c);
+                    rendererPane.paintComponent(g2, cell, this,
+                            r.x + distance, r.y, r.width, r.height, true);
+                }
+                g2.dispose();
+            }
+        }
+    }
+
 
     private static class TableMouseHandler implements MouseInputListener {
 

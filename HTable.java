@@ -28,10 +28,11 @@ import java.util.*;
 import java.util.List;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * HTable — Tableau Swing avancé inspiré des outils tableau de Microsoft Word.
- *
+
  * Point d'entrée unique de toutes les fonctionnalités. L'utilisateur n'a besoin
  * que de cette classe pour tout faire.
  *
@@ -88,6 +89,12 @@ public class HTable extends JTable {
 
     private CellSelectionModel cellSelectionModel;
 
+    /** Vrai pendant un lot de déplacements de colonnes (voir runColumnReorder) : columnMoved est alors suspendu. */
+    private boolean columnReorderInProgress;
+
+    /** Autorise le réordonnancement des colonnes par glisser-déposer sur l'en-tête. */
+    private boolean columnReorderingAllowed = true;
+
     /**
      * Si vrai (défaut), un changement de structure signalé par le TableModel
      * (fireTableStructureChanged, nouveau modèle...) efface la structure : des
@@ -135,24 +142,8 @@ public class HTable extends JTable {
     private boolean editingCell = false;
     private boolean gridVisible = true;
 
-    /**
-     * Alignement horizontal de l'en-tête par colonne. Clé = index de colonne,
-     * valeur = SwingConstants.LEFT / CENTER / RIGHT. Si absent, LEFT est
-     * utilisé par défaut.
-     */
-    private final Map<Integer, Integer> columnHeaderAlignments = new HashMap<>();
-
-    /**
-     * Map des Styles visuels des en-têtes par colonne. Clé = index de colonne,
-     * valeur = HeaderStyle personnalisé.
-     */
-    public final Map<Integer, HeaderStyle> headerStyles = new HashMap<>();
-
-    /**
-     * Couleurs de fond et de texte custom par ligne
-     */
-    private final Map<Integer, Color> rowBackgroundColors = new HashMap<>();
-    private final Map<Integer, Color> rowForegroundColors = new HashMap<>();
+    /** Styles d'en-tête, indexés par colonne MODÈLE : ils suivent leur colonne. */
+    private final Map<Integer, HeaderStyle> headerStyles = new HashMap<>();
 
     /**
      * États visuels génériques: focus, survol... (possibles extensions
@@ -161,7 +152,7 @@ public class HTable extends JTable {
     private final Map<String, Object> visualStates = new HashMap<>();
 
     /**
-     * Edieur de sous cellule.
+     * Editeur de sous cellule.
      */
     private final JTextField internalEditor = new JTextField();
 
@@ -221,6 +212,16 @@ public class HTable extends JTable {
     // Complétion automatique des éditeurs texte (active partout pour l'instant)
     private boolean autoCompleteEnabled = true;
     private SuggestionScope suggestionScope = SuggestionScope.BOTH;
+
+    /** Référence d'un tri par couleur : colonne MODÈLE et couleur de fond de la cellule cliquée. */
+    private record ColorSortReference(int modelColumn, Color color) {
+    }
+
+    //Tri par couleur de cellule activée
+    private boolean colorSortEnabled;
+
+    //Couleur de référence pour le tri par couleur de cellule
+    private ColorSortReference colorSortReference;
 
     // CONSTRUCTEURS
     public HTable() {
@@ -310,7 +311,7 @@ public class HTable extends JTable {
         getColumnModel().addColumnModelListener(new TableColumnModelListener() {
             @Override
             public void columnMoved(TableColumnModelEvent e) {
-                if (e.getFromIndex() != e.getToIndex()) {
+                if (e.getFromIndex() != e.getToIndex() && !columnReorderInProgress) {
                     cellSelectionModel.clearSelection();
                     TableStructureIntegrity.enforceColumnAdjacency(HTable.this);
                     refreshUI();
@@ -353,6 +354,13 @@ public class HTable extends JTable {
         }
     }
 
+    /**
+     * Colonnes VUE touchées par la sélection, triées et sans doublon.
+     * <p>
+     * Ce sont les colonnes qui contiennent au moins une cellule sélectionnée, pas
+     * les cellules elles-mêmes. Voir l'avertissement de
+     * {@link #getSelectedRowsArray()} avant de croiser lignes et colonnes.
+     */
     public CellSelectionModel getCellSelectionModel() {
         return cellSelectionModel;
     }
@@ -499,20 +507,25 @@ public class HTable extends JTable {
     }
 
     /**
-     * Applique une couleur de fond à toute une ligne. Utilise l'ancienne Map
-     * rowBackgroundColors pour rester compatible avec le code existant.
+     * Applique une couleur de fond à toutes les cellules existantes de la ligne
+     * (indice VUE), via leur style : la couleur suit les données lors d'un tri
+     * ou d'un déplacement. Une colonne ajoutée ensuite n'aura pas cette couleur.
+     *
+     * @param color couleur souhaitée, ou null pour retirer la couleur custom
      */
     public void setRowBackground(int row, Color color) {
-        if (color == null) {
-            rowBackgroundColors.remove(row);
-        } else {
-            rowBackgroundColors.put(row, color);
+        for (int c = 0; c < getColumnCount(); c++) {
+            withStyle(row, c, s -> s.setBackground(color));
         }
         refreshUI();
     }
 
+    /**
+     * Couleur de fond commune à toutes les cellules de la ligne, ou null si
+     * aucune n'est définie ou si les cellules n'ont pas toutes la même.
+     */
     public Color getRowBackground(int row) {
-        return rowBackgroundColors.get(row);
+        return commonRowColor(row, CellStyle::getBackground);
     }
 
     /**
@@ -539,18 +552,33 @@ public class HTable extends JTable {
         refreshUI();
     }
 
+    /** Même principe que {@link #setRowBackground}, pour la couleur du texte. */
     public void setRowForeground(int row, Color color) {
-        if (color == null) {
-            rowForegroundColors.remove(row);
-        } else {
-            rowForegroundColors.put(row, color);
+        for (int c = 0; c < getColumnCount(); c++) {
+            withStyle(row, c, s -> s.setForeground(color));
         }
         refreshUI();
     }
 
+    /** Couleur de texte commune à toutes les cellules de la ligne, ou null. */
     public Color getRowForeground(int row) {
-        return rowForegroundColors.get(row);
+        return commonRowColor(row, CellStyle::getForeground);
     }
+
+    private Color commonRowColor(int row, Function<CellStyle, Color> getter) {
+        Color common = null;
+        for (int c = 0; c < getColumnCount(); c++) {
+            CellStyle style = getCellStyle(row, c);
+            Color color = (style == null) ? null : getter.apply(style);
+            if (c == 0) {
+                common = color;
+            } else if (!Objects.equals(common, color)) {
+                return null;
+            }
+        }
+        return common;
+    }
+
 
     public void setColumnForeground(int col, Color color) {
         for (int r = 0; r < getRowCount(); r++) {
@@ -599,9 +627,9 @@ public class HTable extends JTable {
     /**
      * Applique la même bordure sur toutes les cellules du tableau.
      *
-     * @param color
-     * @param thickness
-     * @param style
+     * @param color: Couleur de la bordure
+     * @param thickness: Épaisseur de la bordure
+     * @param style: Style de la cellule
      */
     public void setBorderAll(Color color, float thickness, int style) {
         for (int r = 0; r < getRowCount(); r++) {
@@ -723,9 +751,25 @@ public class HTable extends JTable {
                 scrollRectToVisible(cellRect);
             }
         }
+
+        if (colorSortEnabled && !extend) {
+            CellStyle style = getCellStyle(rowIndex, columnIndex);
+            colorSortReference = new ColorSortReference(
+                    toModelColumn(columnIndex), style == null ? null : style.getBackground());
+        }
+
         repaint();
     }
 
+    /**
+     * Modèle de sélection de cellules : source de vérité de la sélection. Il
+     * conserve une liste de plages rectangulaires, ce qui permet de représenter
+     * exactement des cellules non contiguës. Les modèles de sélection natifs de
+     * Swing n'en sont que la projection (lignes et colonnes couvertes).
+     * <p>
+     * Pour connaître les cellules sélectionnées, utiliser
+     * {@code getRanges()}, {@code isCellSelected} ou {@code forEachSelectedCell}.
+     */
     @Override
     public boolean isCellSelected(int row, int column) {
         return cellSelectionModel != null
@@ -972,6 +1016,20 @@ public class HTable extends JTable {
         ((HBasicTableUI) getUI()).getSelectionHandler().selectAll();
     }
 
+    /**
+     * Plage ENGLOBANTE de la sélection : le plus petit rectangle qui contient
+     * toutes les cellules sélectionnées, ou null s'il n'y a pas de sélection.
+     * <p>
+     * Attention : avec des cellules non contiguës (Ctrl+clic), ce rectangle
+     * contient aussi des cellules NON sélectionnées. Pour agir sur les cellules
+     * sélectionnées, ne pas parcourir cette plage : utiliser
+     * {@link #isCellSelected(int, int)}, {@link #forEachSelectedCell} ou
+     * {@code getCellSelectionModel().getRanges()}.
+     * <p>
+     * Convient pour savoir si plusieurs cellules sont sélectionnées, ou pour une
+     * action réservée à une plage unique (par exemple la fusion, après avoir
+     * vérifié qu'il n'y a qu'une seule plage).
+     */
     public int[] getSelectedRowsArray() {
         int[] rows = cellSelectionModel.getSelectedRows();
         int[] sorted = rows.clone();
@@ -980,7 +1038,15 @@ public class HTable extends JTable {
     }
 
     /**
-     * Retourne les index des colonnes visibles (toutes, dans l'ordre).
+     * Lignes VUE touchées par la sélection, triées et sans doublon.
+     * <p>
+     * Ce sont les lignes qui contiennent au moins une cellule sélectionnée, pas
+     * les cellules elles-mêmes. Ne pas la croiser avec {@link #getSelectedColumns()}
+     * pour parcourir des cellules : avec des cellules non contiguës, par exemple
+     * (1,1) et (3,3), ce croisement donnerait 4 cellules au lieu de 2. Même
+     * remarque pour {@link #getSelectedRows()}, hérité de JTable.
+     * <p>
+     * Adapté à une action qui porte sur des lignes entières, comme la suppression.
      */
     public int[] getSelectedColumns() {
         return cellSelectionModel.getSelectedColumns();
@@ -1045,9 +1111,9 @@ public class HTable extends JTable {
     /**
      * Subdivise la cellule focusée ou la cellule (row, col) en une grille de
      * nbRows × nbCols sous-cellules.
-     *
+
      * Si une sous-cellule interne est focusée, la subdivision s'applique sur
-     * elle. Sinon elle s'applique sur la cellule aux coordonnées données.
+     * elle. Sinon, elle s'applique sur la cellule aux coordonnées données.
      *
      * @param row ligne de la cellule cible (indice VUE)
      * @param col colonne de la cellule cible (indice VUE)
@@ -1417,7 +1483,8 @@ public class HTable extends JTable {
         try {
             insertColumnInModel(insertAt, columnName);
             structureModel.columnsInserted(insertAt, insertAt);
-            shiftDeclaredColumnClasses(insertAt, 1);
+            shiftColumnKeys(declaredColumnClasses, insertAt, 1);
+            shiftColumnKeys(headerStyles, insertAt, 1);
         } finally {
             adjustingStructure = false;
         }
@@ -1526,7 +1593,9 @@ public class HTable extends JTable {
             List<MergeRegion> dissolved = structureModel.columnsRemoved(modelCol, modelCol);
             restoreSurvivingValues(dissolved, false, modelCol, modelCol);
             declaredColumnClasses.remove(modelCol);
-            shiftDeclaredColumnClasses(modelCol + 1, -1);
+            headerStyles.remove(modelCol);
+            shiftColumnKeys(declaredColumnClasses, modelCol + 1, -1);
+            shiftColumnKeys(headerStyles, modelCol + 1, -1);
         } finally {
             adjustingStructure = false;
         }
@@ -1626,20 +1695,15 @@ public class HTable extends JTable {
     }
 
     /**
-     * Les types de colonne déclarés sont indexés par colonne MODÈLE : ils
-     * suivent leur colonne quand on en insère ou supprime une avant eux.
+     * Les données rangées par colonne MODÈLE (types déclarés, styles d'en-tête)
+     * suivent leur colonne quand on en insère ou supprime une avant elles.
      */
-    private void shiftDeclaredColumnClasses(int fromModelColumn, int delta) {
-        Map<Integer, Class<?>> shifted = new HashMap<>();
-        for (Map.Entry<Integer, Class<?>> e : declaredColumnClasses.entrySet()) {
-            int key = e.getKey();
-            if (key >= fromModelColumn) {
-                key += delta;
-            }
-            shifted.put(key, e.getValue());
-        }
-        declaredColumnClasses.clear();
-        declaredColumnClasses.putAll(shifted);
+    private static <V> void shiftColumnKeys(Map<Integer, V> map, int fromModelColumn, int delta) {
+        Map<Integer, V> shifted = new HashMap<>();
+        map.forEach((key, value)
+                -> shifted.put(key >= fromModelColumn ? key + delta : key, value));
+        map.clear();
+        map.putAll(shifted);
     }
 
     // ── Fusion ───────────────────────────────────────────────────────────────
@@ -1708,7 +1772,7 @@ public class HTable extends JTable {
                     Object val = m.getValueAt(r, c);
                     original[r - rowStart][c - colStart] = val;
                     if (val != null && !val.toString().trim().isEmpty()) {
-                        if (merged.length() > 0) {
+                        if (!merged.isEmpty()) {
                             merged.append(" ");
                         }
                         merged.append(val.toString().trim());
@@ -1718,7 +1782,7 @@ public class HTable extends JTable {
 
             structureModel.merge(rowStart, colStart, rowEnd, colEnd, original);
 
-            m.setValueAt(merged.length() > 0 ? merged.toString() : null, rowStart, colStart);
+            m.setValueAt(!merged.isEmpty() ? merged.toString() : null, rowStart, colStart);
             for (int r = rowStart; r <= rowEnd; r++) {
                 for (int c = colStart; c <= colEnd; c++) {
                     if (r != rowStart || c != colStart) {
@@ -1983,7 +2047,7 @@ public class HTable extends JTable {
      * Ajustement automatique selon le mode choisi.AUTOFIT_CONTENT : chaque
      * colonne s'adapte au contenu le plus large (en-tête inclus) + une marge de
      * 20px.
-     *
+
      * AUTOFIT_WINDOW : toutes les colonnes se partagent équitablement la
      * largeur du composant parent visible.
      *
@@ -2137,7 +2201,7 @@ public class HTable extends JTable {
     // ── Données ──────────────────────────────────────────────────────────────
     /**
      * Trie le tableau selon une colonne, dans l'ordre croissant ou décroissant.
-     *
+
      * On utilise TableRowSorter pour ne pas perturber les données du modèle. Le
      * tri est visuel — les données sous-jacentes restent dans leur ordre
      * d'insertion.
@@ -2149,7 +2213,17 @@ public class HTable extends JTable {
         if (col < 0 || col >= getColumnCount()) {
             return;
         }
-        TableRowSorter<TableModel> sorter = newNonClickableSorter(getModel());
+        TableRowSorter<TableModel> sorter;
+        if (colorSortEnabled) {
+            ColorSortReference reference = colorSortReference;
+            if (reference == null || reference.modelColumn() != col) {
+                onColorSortWithoutReference(col);
+                return;
+            }
+            sorter = newNonClickableSorter(getModel(), reference);
+        } else {
+            sorter = newNonClickableSorter(getModel());
+        }
         setRowSorter(sorter);
         List<RowSorter.SortKey> keys = new ArrayList<>();
         keys.add(new RowSorter.SortKey(col, order));
@@ -2247,7 +2321,7 @@ public class HTable extends JTable {
      * Insère une formule dans une cellule. La formule est évaluée immédiatement
      * et le résultat est affiché. La formule brute est stockée dans le
      * CellStyle de la cellule pour permettre la recalculation ultérieure.
-     *
+
      * Formules supportées :
      * <pre>
      *   =SUM(A1:A5)      — somme des cellules A1 à A5
@@ -2332,8 +2406,6 @@ public class HTable extends JTable {
         hoveredRow = -1;
         focusedRow = -1;
         focusedColumn = -1;
-        rowBackgroundColors.clear();
-        rowForegroundColors.clear();
         visualStates.clear();
         refreshUI();
     }
@@ -2513,7 +2585,7 @@ public class HTable extends JTable {
      * @param align SwingConstants.LEFT / CENTER / RIGHT
      */
     public void setColumnHeaderAlignment(int col, int align) {
-        columnHeaderAlignments.put(col, align);
+        getHeaderStyle(col).setHorizontalAlignment(align);
         if (getTableHeader() != null) {
             getTableHeader().repaint();
         }
@@ -2527,23 +2599,32 @@ public class HTable extends JTable {
      * @return SwingConstants.LEFT / CENTER / RIGHT
      */
     public int getColumnHeaderAlignment(int col) {
-        return columnHeaderAlignments.getOrDefault(col, SwingConstants.LEFT);
+        return findHeaderStyle(col)
+                .map(HeaderStyle::getHorizontalAlignment)
+                .orElse(SwingConstants.LEFT);
     }
 
     // =========================================================================
 // STYLES DES EN-TÊTES DE COLONNES
 // =========================================================================
     /**
-     * Retourne le HeaderStyle de la colonne donnée. Crée un HeaderStyle vide si
-     * aucun n'existe encore pour cette colonne.
-     *
-     * @param col index de la colonne
-     * @return HeaderStyle de la colonne
+     * Style de l'en-tête de la colonne (indice VUE), créé au besoin. Il est rangé
+     * par colonne modèle et suit donc la colonne lors d'un déplacement. Pour un
+     * indice invalide, renvoie un style détaché : les modifications sont ignorées.
      */
     public HeaderStyle getHeaderStyle(int col) {
-        return headerStyles.computeIfAbsent(col, k -> new HeaderStyle());
+        int modelCol = toModelColumn(col);
+        if (modelCol < 0) {
+            return new HeaderStyle();
+        }
+        return headerStyles.computeIfAbsent(modelCol, k -> new HeaderStyle());
     }
 
+    /** Style existant de l'en-tête (indice VUE), sans jamais en créer. */
+    public Optional<HeaderStyle> findHeaderStyle(int col) {
+        int modelCol = toModelColumn(col);
+        return modelCol < 0 ? Optional.empty() : Optional.ofNullable(headerStyles.get(modelCol));
+    }
     /**
      * Définit la couleur de fond de l'en-tête d'une colonne.
      *
@@ -2578,8 +2659,6 @@ public class HTable extends JTable {
      */
     public void setHeaderAlignment(int col, int align) {
         getHeaderStyle(col).setHorizontalAlignment(align);
-        // Mise à jour de l'ancienne Map pour rétrocompatibilité
-        columnHeaderAlignments.put(col, align);
         if (getTableHeader() != null) {
             getTableHeader().repaint();
         }
@@ -2630,8 +2709,10 @@ public class HTable extends JTable {
      * @param col index de la colonne
      */
     public void resetHeaderStyle(int col) {
-        headerStyles.remove(col);
-        columnHeaderAlignments.remove(col);
+        int modelCol = toModelColumn(col);
+        if (modelCol >= 0) {
+            headerStyles.remove(modelCol);
+        }
         if (getTableHeader() != null) {
             getTableHeader().repaint();
         }
@@ -2642,7 +2723,6 @@ public class HTable extends JTable {
      */
     public void resetAllHeaderStyles() {
         headerStyles.clear();
-        columnHeaderAlignments.clear();
         if (getTableHeader() != null) {
             getTableHeader().repaint();
         }
@@ -2651,6 +2731,40 @@ public class HTable extends JTable {
     // =========================================================================
     // MODÈLE DE STRUCTURE
     // =========================================================================
+
+    /**
+     * Autorise ou interdit le glisser-déposer des en-têtes de colonnes. Remplace
+     * header.setReorderingAllowed(), que HBasicTableUI désactive pour laisser
+     * la main à son propre contrôleur.
+     */
+    public void setColumnReorderingAllowed(boolean allowed) {
+        this.columnReorderingAllowed = allowed;
+    }
+
+    /** Vrai si les colonnes peuvent être réordonnées par glisser-déposer. */
+    public boolean isColumnReorderingAllowed() {
+        return columnReorderingAllowed;
+    }
+
+    /**
+     * Exécute un lot de déplacements de colonnes comme une seule opération : la
+     * réaction habituelle à columnMoved (effacer la sélection, vérifier
+     * l'adjacence des fusions) est suspendue pendant le lot, puis appliquée une
+     * seule fois à la fin. Sans cela, les états intermédiaires d'un bloc en
+     * transit défont ses fusions.
+     */
+    public void runColumnReorder(Runnable moves) {
+        columnReorderInProgress = true;
+        try {
+            moves.run();
+        } finally {
+            columnReorderInProgress = false;
+        }
+        cellSelectionModel.clearSelection();
+        TableStructureIntegrity.enforceColumnAdjacency(this);
+        refreshUI();
+    }
+
     /**
      * Fusions, subdivisions et styles, en coordonnées MODÈLE. Lecture libre ;
      * pour défusionner, préférer unmergeRegion()/unmergeCell() qui restituent
@@ -3134,6 +3248,40 @@ public class HTable extends JTable {
         return isSortingEnabled();
     }
 
+    /**
+     * Active ou désactive le tri par couleur de fond. Une fois actif, l'utilisateur
+     * clique sur une cellule : sa couleur de fond devient la référence. Un clic sur
+     * l'icône de tri de la colonne de cette cellule place ensuite en haut
+     * (croissant) ou en bas (décroissant) les cellules de cette couleur, les autres
+     * gardant leur ordre. Changer ce réglage efface le tri en cours et la référence.
+     * <p>
+     * Ne concerne que {@link #sortByColumn} ; le tri sur plusieurs colonnes
+     * ({@link #sortByColumns}) reste un tri sur les valeurs.
+     */
+    public void setColorSortEnabled(boolean enabled) {
+        if (colorSortEnabled == enabled) {
+            return;
+        }
+        colorSortEnabled = enabled;
+        colorSortReference = null;
+        clearSort();
+        firePropertyChange("colorSortEnabled", !enabled, enabled);
+    }
+
+    public boolean isColorSortEnabled() {
+        return colorSortEnabled;
+    }
+
+    /**
+     * Appelé quand un tri par couleur est demandé sans cellule de référence valide :
+     * aucune cellule cliquée depuis l'activation, ou cellule d'une autre colonne.
+     * Ne fait rien par défaut ; à redéfinir pour informer l'utilisateur.
+     *
+     * @param modelColumn colonne MODÈLE dont le tri a été demandé
+     */
+    protected void onColorSortWithoutReference(int modelColumn) {
+    }
+
     @Override
     public void setModel(TableModel dataModel) {
         TableModel previous = getModel();
@@ -3144,6 +3292,7 @@ public class HTable extends JTable {
         if (dataModel != previous) {
             // Fusions, subdivisions et styles décrivaient l'ancien modèle
             declaredColumnClasses.clear();
+            headerStyles.clear();
             structureModel.clear();
         }
         if (getAutoCreateRowSorter()) {
@@ -3352,8 +3501,15 @@ public class HTable extends JTable {
      * que sur getColumnClass() du modèle, pour que le tri numérique reste
      * numérique avec un DefaultTableModel.
      */
-    private TableRowSorter<TableModel> newNonClickableSorter(TableModel model) {
+    private TableRowSorter<TableModel> newNonClickableSorter(TableModel model,
+                                                             ColorSortReference byColor) {
         return new TableRowSorter<>(model) {
+            {
+                if (byColor != null) {
+                    setModelWrapper(new ColorRankWrapper(model, byColor));
+                }
+            }
+
             @Override
             public boolean isSortable(int column) {
                 return false;
@@ -3361,6 +3517,9 @@ public class HTable extends JTable {
 
             @Override
             public Comparator<?> getComparator(int column) {
+                if (byColor != null && column == byColor.modelColumn()) {
+                    return Comparator.<Integer>naturalOrder();
+                }
                 Comparator<?> registered = findRegisteredComparator(modelColumnClass(column));
                 return registered != null ? registered : ColumnComparators.DEFAULT;
             }
@@ -3369,7 +3528,64 @@ public class HTable extends JTable {
             protected boolean useToString(int column) {
                 return false;
             }
+
+            /**
+             * Enveloppe du modèle pour un tri par couleur : dans la colonne de
+             * référence, la valeur de chaque cellule est remplacée par un rang
+             * (0 = même couleur de fond que la référence, 1 = autre). Déclarée ici,
+             * dans le sorter, car ModelWrapper est protected : seules les
+             * sous-classes de DefaultRowSorter peuvent l'étendre.
+             */
+            private final class ColorRankWrapper extends ModelWrapper<TableModel, Integer> {
+
+                private final TableModel wrapped;
+                private final ColorSortReference reference;
+
+                ColorRankWrapper(TableModel wrapped, ColorSortReference reference) {
+                    this.wrapped = wrapped;
+                    this.reference = reference;
+                }
+
+                @Override
+                public TableModel getModel() {
+                    return wrapped;
+                }
+
+                @Override
+                public int getColumnCount() {
+                    return wrapped.getColumnCount();
+                }
+
+                @Override
+                public int getRowCount() {
+                    return wrapped.getRowCount();
+                }
+
+                @Override
+                public Object getValueAt(int row, int column) {
+                    if (column != reference.modelColumn()) {
+                        return wrapped.getValueAt(row, column);
+                    }
+                    try {
+                        CellStyle style = structureModel.getCellStyle(row, column, SubCellPath.ROOT);
+                        return Objects.equals(style.getBackground(), reference.color()) ? 0 : 1;
+                    } catch (RuntimeException notYetSynchronized) {
+                        // Ligne insérée dans le modèle avant le modèle de structure :
+                        // classée comme « autre couleur ».
+                        return 1;
+                    }
+                }
+
+                @Override
+                public Integer getIdentifier(int row) {
+                    return row;
+                }
+            }
         };
+    }
+
+    private TableRowSorter<TableModel> newNonClickableSorter(TableModel model) {
+        return newNonClickableSorter(model, null);
     }
 
     /**
