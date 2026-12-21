@@ -1,5 +1,7 @@
 package hsupertable;
 
+import hcomponents.HWindow;
+
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
 import javax.swing.border.LineBorder;
@@ -38,7 +40,7 @@ public class AutoComplete {
     private final JList<String> list = new JList<>(listModel);
 
     // La fenêtre flottante (sans bordure ni barre de titre) qui apparaît sous le champ de texte pour afficher la JList.
-    private JWindow popup;
+    private HWindow popup;
 
     /**
      * La source dynamique des données (fournisseur de suggestions).
@@ -323,7 +325,7 @@ public class AutoComplete {
             if (popup != null) {
                 popup.dispose();
             }
-            popup = new JWindow(owner);
+            popup = new HWindow(owner);
             popup.setFocusableWindowState(false);
             popup.setAutoRequestFocus(false);
             JComponent content = (JComponent) popup.getContentPane();

@@ -1,6 +1,7 @@
 package hsupertable;
 
-import hsupertable.formula.HTableFormula;
+import hsupertable.formula.FormulaEngine;
+import hsupertable.formula.TableModelContext;
 import hsupertable.geometry.TableGeometry;
 import hsupertable.geometry.TableGeometry.InternalCellHit;
 import hsupertable.geometry.TableStructureIntegrity;
@@ -16,6 +17,7 @@ import hsupertable.style.HTableStyle;
 import hsupertable.style.HTableStyle.HeaderStyle;
 import hsupertable.view.HBasicTableUI;
 import hsupertable.view.HCheckBoxEditor;
+import hsupertable.view.HCursors;
 
 import javax.swing.*;
 import javax.swing.event.*;
@@ -132,6 +134,13 @@ public class HTable extends JTable {
      */
     private MenuHandler menuController;
 
+    /**
+     * Moteur de formules de CE tableau : il possède le catalogue des
+     * fonctions disponibles. Un moteur par tableau permet à deux tableaux
+     * d'avoir des fonctions différentes.
+     */
+    private FormulaEngine formulaEngine = new FormulaEngine();
+
     // =========================================================================
     // ÉTATS VISUELS
     // =========================================================================
@@ -223,6 +232,9 @@ public class HTable extends JTable {
     //Couleur de référence pour le tri par couleur de cellule
     private ColorSortReference colorSortReference;
 
+    private final Map<HCursors.Role, Cursor> roleCursors = new EnumMap<>(HCursors.Role.class);
+    private HCursors.Role currentRole = HCursors.Role.POINTER;
+
     // CONSTRUCTEURS
     public HTable() {
         this(new HDefaultTableModel());
@@ -255,6 +267,8 @@ public class HTable extends JTable {
         headerEditor.setVisible(false);
         headerEditor.setBorder(BorderFactory.createLineBorder(new Color(13, 110, 253), 2));
         headerEditor.setFont(new Font("Segoe UI", Font.BOLD, 13));
+
+        setCursor(getRoleCursor(HCursors.Role.POINTER));
 
 // Validation à Enter
         headerEditor.addActionListener(e -> stopHeaderEdit());
@@ -312,9 +326,7 @@ public class HTable extends JTable {
             @Override
             public void columnMoved(TableColumnModelEvent e) {
                 if (e.getFromIndex() != e.getToIndex() && !columnReorderInProgress) {
-                    cellSelectionModel.clearSelection();
-                    TableStructureIntegrity.enforceColumnAdjacency(HTable.this);
-                    refreshUI();
+                    runColumnReorder(() -> { });
                 }
             }
 
@@ -1010,6 +1022,30 @@ public class HTable extends JTable {
     }
 
     /**
+     * Étend la sélection de colonnes depuis son ancre jusqu'à la colonne col
+     * (Maj+clic sur un en-tête). L'ancre est celle de la dernière sélection de
+     * colonnes ; s'il n'y en a pas (aucune sélection, ou sélection de cellules
+     * qui ne couvre pas toute la hauteur), équivaut à selectColumn(col).
+     */
+    public void extendColumnSelectionTo(int col) {
+        if (getRowCount() == 0 || col < 0 || col >= getColumnCount()) {
+            return;
+        }
+        int lastRow = getRowCount() - 1;
+        CellRange sel = getSelection();
+        Point anchor = cellSelectionModel.getAnchorCell(); // x = ligne, y = colonne
+        boolean isColumnSelection = cellSelectionModel.getRanges().size() == 1
+                && sel != null && sel.rowStart == 0 && sel.rowEnd == lastRow
+                && anchor.x == 0 && anchor.y >= 0 && anchor.y < getColumnCount();
+        if (!isColumnSelection) {
+            selectColumn(col);
+            return;
+        }
+        cellSelectionModel.extendTo(lastRow, col);
+        setFocusedCell(0, Math.min(anchor.y, col));
+    }
+
+    /**
      * Sélectionne tout le tableau.
      */
     public void selectAll() {
@@ -1068,16 +1104,17 @@ public class HTable extends JTable {
 
     public void setInteractionMode(int mode) {
         this.interactionMode = mode;
-        // Changer le curseur selon le mode
-        switch (mode) {
-            case MODE_DRAW ->
-                    setCursor(Cursor.getPredefinedCursor(Cursor.CROSSHAIR_CURSOR));
-            case MODE_ERASE ->
-                    setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-            default ->
-                    setCursor(Cursor.getDefaultCursor());
-        }
+        updateRole(roleForInteractionMode());
         refreshUI();
+    }
+
+    /** Retourne le rôle de repos correspondant au mode d'interaction actuel. */
+    public HCursors.Role roleForInteractionMode() {
+        return switch (interactionMode) {
+            case MODE_DRAW -> HCursors.Role.DRAW;
+            case MODE_ERASE -> HCursors.Role.ERASE;
+            default -> HCursors.Role.POINTER;
+        };
     }
 
     public int getInteractionMode() {
@@ -2318,18 +2355,49 @@ public class HTable extends JTable {
     // MODÈLE, comme la notation A1 qu'elles utilisent. Un tri de l'affichage ne
     // change donc ni leur cible ni leur résultat.
     /**
-     * Insère une formule dans une cellule. La formule est évaluée immédiatement
-     * et le résultat est affiché. La formule brute est stockée dans le
-     * CellStyle de la cellule pour permettre la recalculation ultérieure.
+     * Le moteur de formules de ce tableau. C'est lui qui porte le catalogue des
+     * fonctions : pour ajouter une fonction à CE tableau,
+     * <pre>
+     *   table.getFormulaEngine().register(FormulaFunction.of("DOUBLE",
+     *           "DOUBLE(nombre)", "Double d'un nombre",
+     *           a -&gt; a.number(0) * 2));
+     * </pre> Elle apparaît alors dans le dialogue « Insérer une formule » et
+     * s'utilise dans les formules (=DOUBLE(A1)).
+     */
+    public FormulaEngine getFormulaEngine() {
+        return formulaEngine;
+    }
 
-     * Formules supportées :
+    /**
+     * Remplace le moteur de formules (ex. pour partager un même catalogue
+     * entre plusieurs tableaux, ou pour restreindre les fonctions
+     * disponibles).
+     *
+     * <p>
+     * Les formules déjà présentes ne sont PAS recalculées : appeler
+     * {@link #recalculateAllFormulas()} si nécessaire.
+     *
+     * @param engine le nouveau moteur, non null
+     */
+    public void setFormulaEngine(FormulaEngine engine) {
+        this.formulaEngine = java.util.Objects.requireNonNull(engine, "engine");
+    }
+
+    /**
+     * Insère une formule dans une cellule. La syntaxe est vérifiée AVANT toute
+     * modification : une formule invalide est refusée et le tableau reste
+     * inchangé. Sinon, la formule est évaluée immédiatement, le résultat est
+     * affiché, et la formule brute est stockée dans le CellStyle de la cellule
+     * pour permettre la recalculation ultérieure.
+     *
+     * <p>
+     * Les fonctions disponibles sont celles du {@link #getFormulaEngine()
+     * moteur} du tableau. Exemples :
      * <pre>
      *   =SUM(A1:A5)      — somme des cellules A1 à A5
-     *   =AVERAGE(B1:B3)  — moyenne de B1 à B3
-     *   =COUNT(C1:C10)   — nombre de cellules non vides
-     *   =MAX(A1:A5)      — valeur maximale
-     *   =MIN(A1:A5)      — valeur minimale
-     *   =A1+B2           — addition simple entre deux cellules
+     *   =A1-B1           — soustraction entre deux cellules
+     *   =IF(A1&gt;5;A1;0)   — condition
+     *   =SUM(ABOVE)      — somme des cellules au-dessus
      * </pre>
      *
      * La notation de colonne est alphabétique (A=0, B=1, ...) et les lignes
@@ -2338,15 +2406,21 @@ public class HTable extends JTable {
      * @param row ligne de la cellule cible (0-indexée, MODÈLE)
      * @param col colonne de la cellule cible (0-indexée, MODÈLE)
      * @param formula la formule, doit commencer par "="
+     * @return vrai si la formule a été enregistrée ; faux si elle a été
+     * refusée (null, sans "=", cellule hors tableau, ou syntaxe invalide —
+     * {@code getFormulaEngine().validate(formula)} donne la raison)
      */
-    public void setCellFormula(int row, int col, String formula) {
+    public boolean setCellFormula(int row, int col, String formula) {
         if (formula == null || !formula.startsWith("=") || !isModelCell(row, col)) {
-            return;
+            return false;
+        }
+        if (formulaEngine.validate(formula).isError()) {
+            return false;
         }
         structureModel.getCellStyle(row, col, SubCellPath.ROOT).setFormula(formula);
-        Object result = HTableFormula.evaluate(formula, getModel(), row, col);
-        getModel().setValueAt(result, row, col);
+        getModel().setValueAt(computeFormula(formula, row, col), row, col);
         refreshUI();
+        return true;
     }
 
     /**
@@ -2366,7 +2440,7 @@ public class HTable extends JTable {
         if (formula == null || formula.isEmpty()) {
             return getModel().getValueAt(row, col);
         }
-        return HTableFormula.evaluate(formula, getModel(), row, col);
+        return computeFormula(formula, row, col);
     }
 
     /**
@@ -2380,12 +2454,20 @@ public class HTable extends JTable {
             for (int c = 0; c < m.getColumnCount(); c++) {
                 String formula = structureModel.getCellStyle(r, c, SubCellPath.ROOT).getFormula();
                 if (formula != null && !formula.isEmpty()) {
-                    Object result = HTableFormula.evaluate(formula, m, r, c);
-                    m.setValueAt(result, r, c);
+                    m.setValueAt(computeFormula(formula, r, c), r, c);
                 }
             }
         }
         refreshUI();
+    }
+
+    /**
+     * Évalue une formule avec le moteur du tableau, pour la cellule (row, col).
+     * Retourne ce que la cellule affiche : la valeur, ou le message d'erreur.
+     */
+    private Object computeFormula(String formula, int row, int col) {
+        return formulaEngine.evaluate(formula,
+                new TableModelContext(getModel(), row, col)).toCellValue();
     }
 
     // ── Propriétés générales ─────────────────────────────────────────────────
@@ -2746,23 +2828,376 @@ public class HTable extends JTable {
         return columnReorderingAllowed;
     }
 
+    // ── Report de l'ordre des colonnes dans le modèle ────────────────────────
+    /**
+     * Vrai pendant la mise à jour du modèle après un réordonnancement : les
+     * colonnes existantes sont alors conservées au lieu d'être recréées.
+     */
+    private boolean keepColumnsOnStructureChange;
+
+    /**
+     * Ne recrée pas les colonnes quand le modèle est réordonné (voir
+     * commitColumnOrderToModel) : les TableColumn existantes gardent largeurs,
+     * rendus et titres, seuls leurs indices modèle changent.
+     */
+    @Override
+    public void createDefaultColumnsFromModel() {
+        if (keepColumnsOnStructureChange) {
+            return;
+        }
+        super.createDefaultColumnsFromModel();
+    }
+
     /**
      * Exécute un lot de déplacements de colonnes comme une seule opération : la
-     * réaction habituelle à columnMoved (effacer la sélection, vérifier
-     * l'adjacence des fusions) est suspendue pendant le lot, puis appliquée une
-     * seule fois à la fin. Sans cela, les états intermédiaires d'un bloc en
-     * transit défont ses fusions.
+     * réaction habituelle à columnMoved est suspendue pendant le lot, puis on
+     * vérifie l'adjacence des fusions et l'ordre d'affichage est reporté dans le
+     * modèle (voir commitColumnOrderToModel). Sans cela, les états intermédiaires
+     * d'un bloc en transit défont ses fusions.
      */
     public void runColumnReorder(Runnable moves) {
+        // Le focus suit sa colonne : on la retient par son objet, pas par son indice
+        TableColumnModel columnModel = getColumnModel();
+        TableColumn focusedColumnRef = focusedColumn >= 0 && focusedColumn < columnModel.getColumnCount()
+                ? columnModel.getColumn(focusedColumn) : null;
         columnReorderInProgress = true;
         try {
             moves.run();
+            TableStructureIntegrity.enforceColumnAdjacency(this);
+            normalizeMergedColumnOrder();
+            commitColumnOrderToModel();
         } finally {
             columnReorderInProgress = false;
         }
+        for (int v = 0; focusedColumnRef != null && v < columnModel.getColumnCount(); v++) {
+            if (columnModel.getColumn(v) == focusedColumnRef) {
+                focusedColumn = v;
+                break;
+            }
+        }
         cellSelectionModel.clearSelection();
-        TableStructureIntegrity.enforceColumnAdjacency(this);
         refreshUI();
+    }
+
+    /**
+     * Remet dans l'ordre du modèle les colonnes de chaque fusion horizontale :
+     * la valeur d'une fusion est stockée dans sa colonne d'origine, la plus à
+     * gauche, et doit y rester quand le modèle est réordonné. Sans effet tant
+     * qu'on ne déplace que des blocs entiers.
+     */
+    private void normalizeMergedColumnOrder() {
+        TableColumnModel columnModel = getColumnModel();
+        for (MergeRegion region : structureModel.getMergeRegions()) {
+            if (region.colSpan <= 1) {
+                continue;
+            }
+            int first = Integer.MAX_VALUE;
+            for (int i = 0; i < region.colSpan; i++) {
+                int viewIndex = convertColumnIndexToView(region.originCol + i);
+                if (viewIndex < 0) {
+                    first = -1;
+                    break;
+                }
+                first = Math.min(first, viewIndex);
+            }
+            if (first < 0) {
+                continue;
+            }
+            for (int i = 0; i < region.colSpan; i++) {
+                int current = convertColumnIndexToView(region.originCol + i);
+                if (current != first + i) {
+                    columnModel.moveColumn(current, first + i);
+                }
+            }
+        }
+    }
+
+    /**
+     * Reporte l'ordre d'affichage des colonnes dans le modèle : à la fin, la
+     * colonne affichée en position v est aussi la colonne MODÈLE v. Données,
+     * titres, structure (fusions, subdivisions, styles), types déclarés, styles
+     * d'en-tête, tri et référence de tri par couleur sont permutés d'un seul
+     * tenant, et les TableColumn existantes sont conservées (largeurs, rendu).
+     * Sans effet si l'ordre d'affichage est déjà celui du modèle, ou si le
+     * modèle ne sait pas se réordonner (voir canReorderColumnsInModel).
+     */
+    private void commitColumnOrderToModel() {
+        TableColumnModel columnModel = getColumnModel();
+        int n = columnModel.getColumnCount();
+        if (n != getModel().getColumnCount() || !canReorderColumnsInModel()) {
+            return;
+        }
+        // La colonne MODÈLE m sera affichée en position newIndexOfColumn[m]
+        int[] newIndexOfColumn = new int[n];
+        boolean[] seen = new boolean[n];
+        boolean identity = true;
+        for (int v = 0; v < n; v++) {
+            int m = columnModel.getColumn(v).getModelIndex();
+            if (m < 0 || m >= n || seen[m]) {
+                return; // colonnes incohérentes : on ne touche à rien
+            }
+            seen[m] = true;
+            newIndexOfColumn[m] = v;
+            identity &= (m == v);
+        }
+        if (identity) {
+            return;
+        }
+        if (isEditing() && !getCellEditor().stopCellEditing()) {
+            getCellEditor().cancelCellEditing();
+        }
+
+        // État que le changement de structure du modèle réinitialise
+        int rows = getRowCount();
+        int[] heights = new int[rows];
+        for (int r = 0; r < rows; r++) {
+            heights[r] = getRowHeight(r);
+        }
+        RowSorter<? extends TableModel> sorter = getRowSorter();
+        List<RowSorter.SortKey> sortKeys = sorter == null
+                ? List.of() : new ArrayList<>(sorter.getSortKeys());
+        // Titres affichés (un titre renommé ne vit que dans sa TableColumn)
+        Object[] titles = new Object[n];
+        for (int v = 0; v < n; v++) {
+            titles[v] = columnModel.getColumn(v).getHeaderValue();
+        }
+
+        InternalCellHit oldInternalFocus = focusedInternalCell; // effacé par le changement de structure
+        adjustingStructure = true;
+        keepColumnsOnStructureChange = true;
+        try {
+            structureModel.columnsReordered(newIndexOfColumn);
+            permuteColumnKeys(declaredColumnClasses, newIndexOfColumn);
+            permuteColumnKeys(headerStyles, newIndexOfColumn);
+            if (colorSortReference != null) {
+                colorSortReference = new ColorSortReference(
+                        newIndexOfColumn[colorSortReference.modelColumn()], colorSortReference.color());
+            }
+            for (int v = 0; v < n; v++) {
+                columnModel.getColumn(v).setModelIndex(v);
+            }
+            reorderColumnsInModel(newIndexOfColumn, titles);
+        } finally {
+            keepColumnsOnStructureChange = false;
+            adjustingStructure = false;
+        }
+
+        if (oldInternalFocus != null && oldInternalFocus.col >= 0 && oldInternalFocus.col < n) {
+            focusedInternalCell = new InternalCellHit(oldInternalFocus.row,
+                    newIndexOfColumn[oldInternalFocus.col], oldInternalFocus.path);
+        }
+
+        // Le changement de structure a réinitialisé les hauteurs de lignes et
+        // la lecture du modèle par le tri
+        for (int r = 0; r < Math.min(rows, getRowCount()); r++) {
+            if (getRowHeight(r) != heights[r]) {
+                super.setRowHeight(r, heights[r]);
+            }
+        }
+        reapplySortAfterColumnReorder(sortKeys, newIndexOfColumn);
+    }
+
+    /**
+     * Rétablit le tri en cours sur les colonnes à leurs nouveaux indices
+     * (tri par couleur compris), puisqu'un tri désigne ses colonnes par
+     * indice MODÈLE.
+     */
+    private void reapplySortAfterColumnReorder(List<RowSorter.SortKey> oldKeys, int[] newIndexOfColumn) {
+        if (oldKeys.isEmpty()) {
+            return;
+        }
+        List<RowSorter.SortKey> keys = new ArrayList<>();
+        for (RowSorter.SortKey key : oldKeys) {
+            int col = key.getColumn();
+            keys.add(new RowSorter.SortKey(
+                    col >= 0 && col < newIndexOfColumn.length ? newIndexOfColumn[col] : col,
+                    key.getSortOrder()));
+        }
+        TableRowSorter<TableModel> sorter = (colorSortReference != null && keys.size() == 1)
+                ? newNonClickableSorter(getModel(), colorSortReference)
+                : newNonClickableSorter(getModel());
+        setRowSorter(sorter);
+        sorter.setSortKeys(keys);
+        sorter.sort();
+    }
+
+    /**
+     * Renumérote les clés d'une table indexée par colonne MODÈLE : la colonne i
+     * devient la colonne newIndexOfColumn[i].
+     */
+    private static <V> void permuteColumnKeys(Map<Integer, V> map, int[] newIndexOfColumn) {
+        Map<Integer, V> permuted = new HashMap<>();
+        map.forEach((key, value) -> permuted.put(
+                key >= 0 && key < newIndexOfColumn.length ? newIndexOfColumn[key] : key, value));
+        map.clear();
+        map.putAll(permuted);
+    }
+
+    /**
+     * Vrai si le modèle de données sait réordonner ses colonnes. Par défaut,
+     * seuls les DefaultTableModel le savent ; à redéfinir avec
+     * reorderColumnsInModel pour un autre modèle. Sans cela, les colonnes se
+     * déplacent à l'affichage seulement, comme avant.
+     */
+    protected boolean canReorderColumnsInModel() {
+        return getModel() instanceof DefaultTableModel;
+    }
+
+    /**
+     * Réordonne les colonnes du modèle : la colonne MODÈLE i devient la colonne
+     * newIndexOfColumn[i], et les titres sont ceux de titles (indexés par
+     * NOUVEL indice). Doit signaler le changement par un événement de
+     * structure (comme DefaultTableModel.setColumnIdentifiers).
+     */
+    @SuppressWarnings("unchecked")
+    protected void reorderColumnsInModel(int[] newIndexOfColumn, Object[] titles) {
+        if (getModel() instanceof DefaultTableModel dm) {
+            int n = newIndexOfColumn.length;
+            for (Object row : dm.getDataVector()) {
+                Vector<Object> values = (Vector<Object>) row;
+                if (values.size() < n) {
+                    values.setSize(n);
+                }
+                Object[] old = values.toArray();
+                for (int m = 0; m < n; m++) {
+                    if (newIndexOfColumn[m] != m) {
+                        values.set(newIndexOfColumn[m], old[m]);
+                    }
+                }
+            }
+            dm.setColumnIdentifiers(new Vector<Object>(Arrays.asList(titles)));
+            return;
+        }
+        throw new UnsupportedOperationException("Le TableModel " + getModel().getClass().getName()
+                + " n'est pas un DefaultTableModel : surchargez reorderColumnsInModel().");
+    }
+
+    // ── Déplacement de lignes ────────────────────────────────────────────────
+    /**
+     * Vrai si les lignes peuvent être déplacées. Un tri actif ne déplace les
+     * lignes qu'à l'affichage : l'ordre du modèle n'aurait plus de rapport
+     * avec ce que l'utilisateur voit, donc le déplacement est alors refusé.
+     */
+    public boolean isRowReorderAvailable() {
+        RowSorter<? extends TableModel> sorter = getRowSorter();
+        return sorter == null || sorter.getSortKeys().isEmpty();
+    }
+
+    /**
+     * Déplace les lignes [firstRow, lastRow] pour que firstRow se retrouve en
+     * toRow (mêmes conventions que DefaultTableModel.moveRow) : le modèle de
+     * données, la structure (fusions, subdivisions, styles) et les hauteurs de
+     * lignes suivent d'un seul tenant. Les lignes déplacées et celles qu'elles
+     * enjambent doivent former des blocs entiers (aucune fusion coupée).
+     *
+     * @return vrai si le déplacement a eu lieu (ou n'avait rien à faire)
+     */
+    public boolean moveRows(int firstRow, int lastRow, int toRow) {
+        int count = lastRow - firstRow + 1;
+        if (!isRowReorderAvailable() || firstRow < 0 || lastRow < firstRow
+                || lastRow >= getRowCount() || toRow < 0 || toRow + count > getRowCount()) {
+            return false;
+        }
+        if (toRow == firstRow) {
+            return true;
+        }
+        if (!isRowMoveCoherent(firstRow, lastRow, toRow)) {
+            return false;
+        }
+        if (isEditing() && !getCellEditor().stopCellEditing()) {
+            return false;
+        }
+
+        // Hauteurs de la zone touchée, déplacées comme les lignes elles-mêmes
+        int lo = Math.min(firstRow, toRow);
+        int hi = Math.max(lastRow, toRow + count - 1);
+        List<Integer> heights = new ArrayList<>(hi - lo + 1);
+        for (int r = lo; r <= hi; r++) {
+            heights.add(getRowHeight(r));
+        }
+        List<Integer> moved = new ArrayList<>(heights.subList(firstRow - lo, lastRow - lo + 1));
+        heights.subList(firstRow - lo, lastRow - lo + 1).clear();
+        heights.addAll(toRow - lo, moved);
+
+        //Capture du focus
+        // Focus à faire suivre (le changement de structure efface le focus de sous-cellule)
+        int oldFocusedRow = focusedRow;
+        InternalCellHit oldInternalFocus = focusedInternalCell;
+
+        // Le modèle signale un simple UPDATE : la structure est mise à jour
+        adjustingStructure = true;
+        try {
+            moveRowsInModel(firstRow, lastRow, toRow);
+            structureModel.rowsMoved(firstRow, lastRow, toRow);
+        } finally {
+            adjustingStructure = false;
+        }
+        for (int i = 0; i < heights.size(); i++) {
+            if (getRowHeight(lo + i) != heights.get(i)) {
+                super.setRowHeight(lo + i, heights.get(i));
+            }
+        }
+        // Le focus suit sa ligne, au lieu de rester sur l'indice qu'elle occupait
+        focusedRow = rowAfterMove(oldFocusedRow, firstRow, lastRow, toRow);
+        if (oldInternalFocus != null) {
+            focusedInternalCell = new InternalCellHit(
+                    rowAfterMove(oldInternalFocus.row, firstRow, lastRow, toRow),
+                    oldInternalFocus.col, oldInternalFocus.path);
+        }
+        clearSelection();
+        return true;
+    }
+
+    /**
+     * Indice d'une ligne après le déplacement des lignes [first, last] en to
+     * (même règle que le modèle de structure) : le bloc se décale de
+     * (to - first), les lignes qu'il enjambe de sa hauteur dans l'autre sens.
+     * Les autres lignes, et les indices négatifs (rien), ne changent pas.
+     */
+    private static int rowAfterMove(int row, int first, int last, int to) {
+        int n = last - first + 1;
+        if (row >= first && row <= last) {
+            return row + (to - first);
+        }
+        if (to > first && row > last && row <= to + n - 1) {
+            return row - n; // le bloc descend : les lignes enjambées remontent
+        }
+        if (to < first && row >= to && row < first) {
+            return row + n; // le bloc monte : les lignes enjambées descendent
+        }
+        return row;
+    }
+
+    /**
+     * Vérifie que le déplacement ne coupe aucune fusion : le bloc déplacé et
+     * les lignes qu'il enjambe doivent commencer et finir sur des frontières
+     * de blocs.
+     */
+    private boolean isRowMoveCoherent(int firstRow, int lastRow, int toRow) {
+        if (TableStructureIntegrity.getRowBlockRange(this, firstRow)[0] != firstRow
+                || TableStructureIntegrity.getRowBlockRange(this, lastRow)[1] != lastRow) {
+            return false;
+        }
+        int count = lastRow - firstRow + 1;
+        if (toRow > firstRow) {
+            int displacedEnd = toRow + count - 1;
+            return TableStructureIntegrity.getRowBlockRange(this, displacedEnd)[1] == displacedEnd;
+        }
+        return TableStructureIntegrity.getRowBlockRange(this, toRow)[0] == toRow;
+    }
+
+    /**
+     * Déplace les lignes MODÈLE [first, last] pour que first se retrouve en to
+     * (mêmes conventions que DefaultTableModel.moveRow). Point d'extension pour
+     * les modèles qui ne sont pas des DefaultTableModel.
+     */
+    protected void moveRowsInModel(int first, int last, int to) {
+        if (getModel() instanceof DefaultTableModel dm) {
+            dm.moveRow(first, last, to);
+            return;
+        }
+        throw new UnsupportedOperationException("Le TableModel " + getModel().getClass().getName()
+                + " n'est pas un DefaultTableModel : surchargez moveRowsInModel().");
     }
 
     /**
@@ -3019,12 +3454,37 @@ public class HTable extends JTable {
         return menuController.getHeaderActions();
     }
 
-    // =========================================================================
-// MENU CONTEXTUEL — ACTIONS PAR DÉFAUT
-// =========================================================================
-// =========================================================================
+    //========================== CURSEUR =======================================
+
+    /** Récupère le curseur configuré pour un rôle, ou le curseur par défaut. */
+    public Cursor getRoleCursor(HCursors.Role role) {
+        return roleCursors.getOrDefault(role, HCursors.getDefault(role));
+    }
+
+    /** Permet de surcharger un curseur uniquement pour cette instance de tableau. */
+    public void setRoleCursor(HCursors.Role role, Cursor cursor) {
+        if (cursor == null) {
+            roleCursors.remove(role);
+        } else {
+            roleCursors.put(role, cursor);
+        }
+        if (this.currentRole == role) {
+            setCursor(getRoleCursor(role));
+        }
+    }
+
+    /** À appeler dans votre MouseMotionListener selon la zone survolée. */
+    public void updateRole(HCursors.Role newRole) {
+        if (this.currentRole != newRole) {
+            this.currentRole = newRole;
+            setCursor(getRoleCursor(newRole));
+        }
+    }
+
+
+// =============================================================================
 // MENU CONTEXTUEL — CONSTRUCTION ET AFFICHAGE
-// =========================================================================
+// =============================================================================
     /**
      * Construit et affiche le menu contextuel pour le contexte donné.
      *
@@ -3311,8 +3771,8 @@ public class HTable extends JTable {
     public void tableChanged(TableModelEvent e) {
         super.tableChanged(e);
 
-         /**
-          *
+        /**
+         *
          * effacer la sélection quand la structure change
          */
         if (cellSelectionModel != null
@@ -3362,12 +3822,42 @@ public class HTable extends JTable {
      */
     private void structureChanged(CellStructureEvent e) {
         switch (e.getType()) {
-            case RESET, SHIFTED, MERGED, UNMERGED ->
+            case MERGED -> {
+                clearInternalCellStates();
+                moveFocusToMergeOrigin(e);
+            }
+            case RESET, SHIFTED, UNMERGED ->
                     clearInternalCellStates();
             default ->
                     pruneStaleInternalCells();
         }
         refreshUI();
+    }
+
+    /**
+     * Invariant : le focus ne repose jamais sur une cellule absorbée. Si la
+     * cellule focusée vient d'être englobée par une fusion, le focus passe à la
+     * cellule principale de la fusion (celle qui est peinte et éditée). Réagir
+     * ici, plutôt que chez chaque appelant, couvre le menu, l'API publique et
+     * les fusions faites directement sur le modèle de structure.
+     */
+    private void moveFocusToMergeOrigin(CellStructureEvent e) {
+        if (focusedRow < 0 || focusedColumn < 0) {
+            return;
+        }
+        int modelRow = toModelRow(focusedRow);
+        int modelCol = toModelColumn(focusedColumn);
+        boolean insideMerge = modelRow >= e.getFirstRow() && modelRow <= e.getLastRow()
+                && modelCol >= e.getFirstCol() && modelCol <= e.getLastCol();
+        if (!insideMerge) {
+            return;
+        }
+        int originRow = convertRowIndexToView(e.getFirstRow());
+        int originCol = convertColumnIndexToView(e.getFirstCol());
+        if (originRow >= 0 && originCol >= 0) {
+            focusedRow = originRow;
+            focusedColumn = originCol;
+        }
     }
 
     // ── Type des colonnes ────────────────────────────────────────────────────

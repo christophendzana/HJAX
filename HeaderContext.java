@@ -19,7 +19,7 @@ public class HeaderContext {
         this.columnName = (columnIndex >= 0 && columnIndex < table.getColumnCount())
                 ? table.getColumnName(columnIndex)
                 : "";
-        this.headerStyle = table.getHeaderStyle(columnIndex);
+        this.headerStyle = table.findHeaderStyle(columnIndex).orElseGet(HeaderStyle::new);
     }
 
     @Override

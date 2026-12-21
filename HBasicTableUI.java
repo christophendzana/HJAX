@@ -25,6 +25,7 @@ import javax.swing.text.JTextComponent;
 import java.awt.*;
 import java.awt.event.*;
 import java.awt.geom.AffineTransform;
+import java.awt.image.BufferedImage;
 
 /**
  * HBasicTableUI — Moteur de rendu visuel de HTable.
@@ -44,6 +45,8 @@ public class HBasicTableUI extends BasicTableUI {
     protected SelectionHandler selectionHandler;
     protected ResizeHandler resizeHandler;
     protected InternalCellHandler internalCellHandler;
+    /** Contrôleur du déplacement de lignes par appui long. */
+    protected RowDragHandler rowDragHandler;
     protected HeaderHandler headerHandler;
 
     /** Contrôleur du glisser-déposer des colonnes (blocs de colonnes fusionnées). */
@@ -304,6 +307,8 @@ public class HBasicTableUI extends BasicTableUI {
         selectionHandler = createSelectionHandler(table);
         resizeHandler = createResizeHandler(table);
         internalCellHandler = createInternalCellHandler(table);
+        rowDragHandler = createRowDragHandler(table);
+        rowDragHandler.install();
         headerHandler = createHeaderHandler(table);
         columnDragHandler = createColumnDragHandler(table);
 
@@ -340,6 +345,11 @@ public class HBasicTableUI extends BasicTableUI {
             }
         }
 
+        if (rowDragHandler != null) {
+            rowDragHandler.dispose();
+            rowDragHandler = null;
+        }
+
         selectionHandler = null;
         resizeHandler = null;
         internalCellHandler = null;
@@ -359,6 +369,11 @@ public class HBasicTableUI extends BasicTableUI {
         return new InternalCellHandler(t);
     }
 
+    /** Fabrique du contrôleur de déplacement de lignes (surchargeable). */
+    protected RowDragHandler createRowDragHandler(HTable t) {
+        return new RowDragHandler(t);
+    }
+
     protected HeaderHandler createHeaderHandler(HTable t) {
         return new HeaderHandler(t);
     }
@@ -370,7 +385,8 @@ public class HBasicTableUI extends BasicTableUI {
 
     @Override
     protected MouseInputListener createMouseInputListener() {
-        return new TableMouseHandler(table, selectionHandler, resizeHandler, internalCellHandler);
+        return new TableMouseHandler(table, selectionHandler, resizeHandler,
+                internalCellHandler, rowDragHandler);
     }
 
     @Override
@@ -1267,6 +1283,16 @@ public class HBasicTableUI extends BasicTableUI {
     // ON SAURA EXACTEMENT Où REGARDER EN CAS DE BUG CAR LES FONCTIONNALITES SONT REGROUPEES EN CLASSES
     //=============================================================================================
     /**
+     * Vrai si un glisser sur l'en-tête déplace les colonnes. Source unique de
+     * cette décision, partagée par HeaderHandler (qui s'abstient alors de
+     * sélectionner pendant le glisser) et ColumnDragHandler (qui déplace).
+     */
+    private static boolean canReorderColumns(HTable t) {
+        JTableHeader header = t.getTableHeader();
+        return header != null && header.isEnabled() && t.isColumnReorderingAllowed();
+    }
+
+    /**
      * HTableHeaderController: interactions souris sur le JTableHeader :
      * renommage (double-clic), menu contextuel (clic droit), sélection de
      * colonne(s) façon Word (clic / clic-glisser en dehors des bordures de
@@ -1331,9 +1357,20 @@ public class HBasicTableUI extends BasicTableUI {
             if (isInSortIconZone(e.getPoint(), col)) {
                 return; // le clic sur l'icône se traite dans mouseClicked
             }
-            headerAnchorCol = col;
-            headerDragCol = col;
-            table.selectColumn(col);
+
+            boolean extend = e.isShiftDown();
+            if (extend) {
+                table.extendColumnSelectionTo(col);
+            } else {
+                table.selectColumn(col);
+            }
+            // Un seul propriétaire par geste : si le glisser sert à déplacer la
+            // colonne (ColumnDragHandler), il ne doit pas aussi sélectionner les
+            // colonnes survolées. Décidé à l'appui, pour rester cohérent jusqu'au
+            // relâchement. L'extension de sélection passe alors par Maj+clic.
+            boolean dragIsReorder = canReorderColumns(table);
+            headerAnchorCol = (extend || dragIsReorder) ? -1 : col;
+            headerDragCol = headerAnchorCol;
         }
 
         @Override
@@ -1359,13 +1396,13 @@ public class HBasicTableUI extends BasicTableUI {
         public void mouseMoved(MouseEvent e) {
             JTableHeader header = table.getTableHeader();
             header.setCursor(isNearColumnHeaderBorder(e.getPoint())
-                    ? Cursor.getPredefinedCursor(Cursor.E_RESIZE_CURSOR)
-                    : Cursor.getPredefinedCursor(Cursor.S_RESIZE_CURSOR));
+                    ? table.getRoleCursor(HCursors.Role.RESIZE_COLUMN)
+                    : table.getRoleCursor(HCursors.Role.POINTER));
         }
 
         @Override
         public void mouseExited(MouseEvent e) {
-            table.getTableHeader().setCursor(Cursor.getDefaultCursor());
+            table.getTableHeader().setCursor(table.getRoleCursor(HCursors.Role.POINTER));
         }
 
         private boolean isNearColumnHeaderBorder(Point point) {
@@ -1446,8 +1483,7 @@ public class HBasicTableUI extends BasicTableUI {
             pressed = false;
             dragging = false;
             JTableHeader header = table.getTableHeader();
-            if (!table.isColumnReorderingAllowed() || !header.isEnabled()
-                    || !SwingUtilities.isLeftMouseButton(e)) {
+            if (!canReorderColumns(table) || !SwingUtilities.isLeftMouseButton(e)) {
                 return;
             }
             if (headerHandler != null && headerHandler.isNearColumnHeaderBorder(e.getPoint())) {
@@ -1639,6 +1675,368 @@ public class HBasicTableUI extends BasicTableUI {
         }
     }
 
+    // =========================================================================
+    // DÉPLACEMENT DES LIGNES PAR APPUI LONG (blocs de lignes fusionnées)
+    // =========================================================================
+    /**
+     * Déplacement de lignes par appui long : l'utilisateur maintient le clic sur
+     * une ligne sans bouger ; après le délai (2 s par défaut) le curseur devient
+     * « flèches croisées » et le bloc de lignes se détache : il flotte sous la
+     * souris pendant que les lignes voisines lui cèdent la place, une unité à la
+     * fois (une ligne seule, ou un bloc de lignes reliées par des fusions, qui
+     * traverse toujours entier). Chaque échange déplace réellement les données
+     * (voir HTable.moveRows). Appelé par TableMouseHandler, comme les autres
+     * handlers : aucun listener propre.
+     */
+    public class RowDragHandler {
+
+        /** Durée par défaut de l'appui long avant que le déplacement s'active (ms). */
+        private static final int DEFAULT_HOLD_DELAY_MS = 2000;
+
+        /** Mouvement toléré pendant l'attente (px) : au-delà, c'est une sélection par glisser. */
+        private static final int HOLD_TOLERANCE = 5;
+
+        /** Couleur du liseré du bloc détaché. */
+        private static final Color ACCENT = new Color(13, 110, 253);
+
+        /** Tableau dont on réordonne les lignes. */
+        private final HTable table;
+
+        /** Calque transparent posé sur le tableau, où flotte le bloc détaché. */
+        private final RowDragOverlay overlay = new RowDragOverlay();
+
+        /** Minuteur à un coup qui déclenche l'activation après l'appui long. */
+        private final javax.swing.Timer holdTimer;
+
+        /** Durée de l'appui long avant activation (ms). */
+        private int holdDelayMs = DEFAULT_HOLD_DELAY_MS;
+
+        /** Vrai entre l'appui et le relâchement d'un clic gauche en attente ou en cours de drag. */
+        private boolean pressed;
+
+        /** Vrai quand l'appui long a abouti : le bloc flotte. */
+        private boolean active;
+
+        /** Point de l'appui, pour mesurer le tremblement pendant l'attente. */
+        private Point pressPoint;
+
+        /** Dernière ordonnée connue de la souris (coordonnées du tableau). */
+        private int lastMouseY;
+
+        /** Première ligne du bloc détaché (indices du tableau). */
+        private int blockStart;
+
+        /** Dernière ligne du bloc détaché. */
+        private int blockEnd;
+
+        /** Ordonnée de référence : le décalage du bloc vaut souris - grabY. */
+        private int grabY;
+
+        /** Décalage visuel courant du bloc par rapport à son emplacement (px). */
+        private int distance;
+
+        /** Cliché du bloc au moment du détachement, repeint tel quel pendant le drag. */
+        private BufferedImage snapshot;
+
+        /** Viewport du tableau, dont on change le mode de défilement pendant le drag. */
+        private JViewport viewport;
+
+        /** Mode de défilement du viewport avant le drag, à rétablir ensuite. */
+        private int savedScrollMode;
+
+        public RowDragHandler(HTable table) {
+            this.table = table;
+            this.holdTimer = new javax.swing.Timer(DEFAULT_HOLD_DELAY_MS, e -> activate());
+            this.holdTimer.setRepeats(false);
+        }
+
+        /** Pose le calque sur le tableau. */
+        public void install() {
+            table.add(overlay);
+        }
+
+        /** Arrête tout drag en cours et retire le calque. */
+        public void dispose() {
+            holdTimer.stop();
+            if (active) {
+                finish();
+            }
+            table.remove(overlay);
+        }
+
+        /** Règle la durée de l'appui long (ms), par exemple pour l'accessibilité. */
+        public void setHoldDelay(int millis) {
+            this.holdDelayMs = Math.max(0, millis);
+        }
+
+        /** Vrai tant qu'un bloc de lignes est détaché. */
+        public boolean isActive() {
+            return active;
+        }
+
+        /**
+         * Appui : on arme le minuteur si l'appui peut devenir un déplacement
+         * (clic gauche simple, mode normal, pas de tri, sur une ligne).
+         */
+        public void handleMousePressed(MouseEvent e) {
+            cancelPending();
+            if (!SwingUtilities.isLeftMouseButton(e) || e.getClickCount() != 1
+                    || table.getInteractionMode() != HTable.MODE_NORMAL
+                    || !table.isRowReorderAvailable()
+                    || table.rowAtPoint(e.getPoint()) < 0) {
+                return;
+            }
+            pressed = true;
+            pressPoint = e.getPoint();
+            lastMouseY = e.getY();
+            holdTimer.setInitialDelay(holdDelayMs);
+            holdTimer.restart();
+        }
+
+        /**
+         * Glissement : pendant l'attente, on absorbe le petit tremblement ; si la
+         * souris s'éloigne, l'appui n'était pas un appui long et on s'efface.
+         * Une fois le bloc détaché, il suit la souris et échange sa place avec
+         * ses voisins.
+         *
+         * @return vrai si l'événement est consommé (pas de sélection par glisser)
+         */
+        public boolean handleMouseDragged(MouseEvent e) {
+            if (!pressed) {
+                return false;
+            }
+            lastMouseY = e.getY();
+            if (!active) {
+                if (e.getPoint().distance(pressPoint) > HOLD_TOLERANCE) {
+                    cancelPending();
+                    return false;
+                }
+                return true;
+            }
+            distance = lastMouseY - grabY;
+            // Plusieurs échanges possibles si la souris a filé d'un coup
+            while (swapWithNeighborIfNeeded()) {
+                // chaque passage avance le bloc : la boucle s'arrête au bord du tableau
+            }
+            distance = clampDistance(distance);
+            table.scrollRectToVisible(new Rectangle(0, Math.max(0, lastMouseY - 24), 1, 48));
+            overlay.refresh();
+            return true;
+        }
+
+        /**
+         * Relâchement : pose le bloc à son emplacement actuel.
+         *
+         * @return vrai si un drag était actif (le relâchement est alors consommé)
+         */
+        public boolean handleMouseReleased(MouseEvent e) {
+            boolean wasActive = active;
+            holdTimer.stop();
+            if (active) {
+                finish();
+            }
+            pressed = false;
+            return wasActive;
+        }
+
+        /** Abandonne l'attente de l'appui long sans toucher à un drag actif. */
+        private void cancelPending() {
+            holdTimer.stop();
+            pressed = false;
+        }
+
+        /**
+         * L'appui a duré : on détache le bloc de lignes sous le point d'appui.
+         * Le curseur devient « flèches croisées » et le bloc se met à flotter.
+         */
+        private void activate() {
+            if (!pressed || active) {
+                return;
+            }
+            int row = table.rowAtPoint(pressPoint);
+            if (row < 0 || table.isResizingRow() || table.isResizingCol()
+                    || table.getInteractionMode() != HTable.MODE_NORMAL
+                    || !table.isRowReorderAvailable()
+                    || (table.isEditing() && !table.getCellEditor().stopCellEditing())) {
+                pressed = false;
+                return;
+            }
+            int[] block = TableStructureIntegrity.getRowBlockRange(table, row);
+            blockStart = block[0];
+            blockEnd = block[1];
+            table.clearSelection(); // le bloc flotte sans surbrillance de sélection
+            table.setHoveredRow(-1); // le survol n'a plus de sens : les lignes vont bouger sous la souris
+            snapshot = captureSnapshot();
+            grabY = lastMouseY;
+            distance = 0;
+            active = true;
+
+            // Le défilement par copie de pixels laisserait des traces du calque
+            viewport = (JViewport) SwingUtilities.getAncestorOfClass(JViewport.class, table);
+            if (viewport != null) {
+                savedScrollMode = viewport.getScrollMode();
+                viewport.setScrollMode(JViewport.SIMPLE_SCROLL_MODE);
+            }
+            table.setCursor(Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR));
+            overlay.refresh();
+        }
+
+        /** Fin du drag : on retire le calque, le curseur et le cliché. */
+        private void finish() {
+            active = false;
+            snapshot = null;
+            overlay.setVisible(false);
+            table.setHoveredRow(-1); // recalculé au prochain mouvement de la souris
+            table.setCursor(Cursor.getDefaultCursor());
+            if (viewport != null) {
+                viewport.setScrollMode(savedScrollMode);
+                viewport = null;
+            }
+            table.refreshUI();
+        }
+
+        /**
+         * Échange le bloc avec l'unité voisine (ligne seule ou bloc entier) si
+         * le décalage dépasse la moitié de sa hauteur : les données sont
+         * réellement déplacées, puis le point de saisie est recalé pour que le
+         * bloc reste sous la souris.
+         *
+         * @return vrai si un échange a eu lieu
+         */
+        private boolean swapWithNeighborIfNeeded() {
+            int dir = Integer.signum(distance); // -1 vers le haut, +1 vers le bas
+            if (dir == 0) {
+                return false;
+            }
+            int neighbor = dir > 0 ? blockEnd + 1 : blockStart - 1;
+            if (neighbor < 0 || neighbor >= table.getRowCount()) {
+                return false;
+            }
+            int[] unit = TableStructureIntegrity.getRowBlockRange(table, neighbor);
+            if (unit[1] >= blockStart && unit[0] <= blockEnd) {
+                return false; // plages incohérentes : on ne touche à rien
+            }
+            int unitHeight = heightOf(unit[0], unit[1]);
+            if (Math.abs(distance) <= unitHeight / 2) {
+                return false;
+            }
+            int count = unit[1] - unit[0] + 1;
+            int to = dir > 0 ? blockStart + count : blockStart - count;
+            if (!table.moveRows(blockStart, blockEnd, to)) {
+                return false;
+            }
+            blockStart += dir * count;
+            blockEnd += dir * count;
+            grabY += dir * unitHeight;
+            distance -= dir * unitHeight;
+            return true;
+        }
+
+        /** Hauteur cumulée des lignes a à b (incluses). */
+        private int heightOf(int a, int b) {
+            int height = 0;
+            for (int r = a; r <= b; r++) {
+                height += table.getRowHeight(r);
+            }
+            return height;
+        }
+
+        /** Emplacement actuel du bloc dans le tableau (toute la largeur). */
+        private Rectangle slotRect() {
+            Rectangle first = table.getCellRect(blockStart, 0, true);
+            Rectangle last = table.getCellRect(blockEnd, 0, true);
+            return new Rectangle(0, first.y, table.getWidth(), last.y + last.height - first.y);
+        }
+
+        /** Garde le bloc entre le haut de la première ligne et le bas de la dernière. */
+        private int clampDistance(int value) {
+            Rectangle slot = slotRect();
+            Rectangle top = table.getCellRect(0, 0, true);
+            Rectangle bottom = table.getCellRect(table.getRowCount() - 1, 0, true);
+            int min = top.y - slot.y;
+            int max = (bottom.y + bottom.height) - (slot.y + slot.height);
+            return Math.max(min, Math.min(max, value));
+        }
+
+        /**
+         * Photographie le bloc tel que le tableau le peint (fusions,
+         * subdivisions, styles). Pris à la résolution de l'écran pour rester net
+         * sur les affichages à échelle supérieure à 100 %.
+         */
+        private BufferedImage captureSnapshot() {
+            Rectangle slot = slotRect();
+            GraphicsConfiguration gc = table.getGraphicsConfiguration();
+            double scale = gc != null ? gc.getDefaultTransform().getScaleX() : 1.0;
+            BufferedImage image = new BufferedImage(
+                    Math.max(1, (int) Math.ceil(slot.width * scale)),
+                    Math.max(1, (int) Math.ceil(slot.height * scale)),
+                    BufferedImage.TYPE_INT_ARGB);
+            Graphics2D g = image.createGraphics();
+            g.scale(scale, scale);
+            g.translate(-slot.x, -slot.y);
+            g.setClip(slot);
+            table.paint(g);
+            g.dispose();
+            return image;
+        }
+
+        /**
+         * Calque transparent à la souris : il grise l'emplacement libéré par le
+         * bloc et peint le cliché du bloc décalé de la distance de drag, avec un
+         * liseré et une ombre légère pour le montrer détaché.
+         */
+        private class RowDragOverlay extends JComponent {
+
+            RowDragOverlay() {
+                setOpaque(false);
+                setVisible(false);
+            }
+
+            /** Laisse passer tous les événements souris vers le tableau. */
+            @Override
+            public boolean contains(int x, int y) {
+                return false;
+            }
+
+            /** Recale le calque sur le tableau, l'affiche et demande un repaint. */
+            void refresh() {
+                setBounds(0, 0, table.getWidth(), table.getHeight());
+                setVisible(true);
+                repaint();
+            }
+
+            @Override
+            protected void paintComponent(Graphics g) {
+                if (!active || snapshot == null) {
+                    return;
+                }
+                Graphics2D g2 = (Graphics2D) g.create();
+                Rectangle slot = slotRect();
+
+                // Emplacement libéré : un puits légèrement grisé
+                g2.setColor(table.getBackground());
+                g2.fillRect(slot.x, slot.y, slot.width, slot.height);
+                g2.setColor(new Color(0, 0, 0, 20));
+                g2.fillRect(slot.x, slot.y, slot.width, slot.height);
+
+                // Ombre légère autour du bloc détaché
+                int y = slot.y + distance;
+                for (int i = 1; i <= 4; i++) {
+                    g2.setColor(new Color(0, 0, 0, 26 - i * 5));
+                    g2.drawRect(slot.x - i, y - i, slot.width - 1 + 2 * i, slot.height - 1 + 2 * i);
+                }
+
+                // Le bloc lui-même, puis son liseré
+                g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                        RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+                g2.drawImage(snapshot, slot.x, y, slot.width, slot.height, null);
+                g2.setColor(ACCENT);
+                g2.drawRect(slot.x, y, slot.width - 1, slot.height - 1);
+                g2.dispose();
+            }
+        }
+    }
+
 
     private static class TableMouseHandler implements MouseInputListener {
 
@@ -1647,13 +2045,16 @@ public class HBasicTableUI extends BasicTableUI {
         private final ResizeHandler resizeHandler;
         private final InternalCellHandler internalCellHandler;
         private Component dispatchComponent;
+        private final RowDragHandler rowDragHandler;
 
         TableMouseHandler(HTable table, SelectionHandler selectionHandler,
-                          ResizeHandler resizeHandler, InternalCellHandler internalCellHandler) {
+                          ResizeHandler resizeHandler, InternalCellHandler internalCellHandler,
+                          RowDragHandler rowDragHandler) {
             this.table = table;
             this.selectionHandler = selectionHandler;
             this.resizeHandler = resizeHandler;
             this.internalCellHandler = internalCellHandler;
+            this.rowDragHandler = rowDragHandler;
         }
 
         @Override
@@ -1726,6 +2127,8 @@ public class HBasicTableUI extends BasicTableUI {
             if (e.getClickCount() == 1) {
                 startEditing(row, col, e);
             }
+            rowDragHandler.handleMousePressed(e); // arme l'appui long (déplacement de lignes)
+
         }
 
         @Override
@@ -1733,6 +2136,11 @@ public class HBasicTableUI extends BasicTableUI {
             if (!SwingUtilities.isLeftMouseButton(e)) {
                 return;
             }
+
+            if (rowDragHandler.handleMouseDragged(e)) {
+                return; // le bloc de lignes détaché suit la souris : pas de sélection par glisser
+            }
+
             if (resizeHandler.handleMouseDragged(e)) {
                 return;
             }
@@ -1758,6 +2166,11 @@ public class HBasicTableUI extends BasicTableUI {
                 return;
             }
 
+            if (rowDragHandler.handleMouseReleased(e)) {
+                dispatchComponent = null; // l'éditeur a été arrêté à l'activation
+                return;
+            }
+
             if (dispatchComponent != null) {
                 Component target = dispatchComponent;
                 dispatchComponent = null;
@@ -1778,6 +2191,8 @@ public class HBasicTableUI extends BasicTableUI {
         public void mouseMoved(MouseEvent e) {
             if (table.getInteractionMode() == HTable.MODE_NORMAL) {
                 resizeHandler.detectResize(e.getPoint());
+            } else {
+                table.updateRole(table.roleForInteractionMode());
             }
 
             if (table.getResizeRowIndex() < 0 && table.getResizeColIndex() < 0) {
@@ -2190,10 +2605,6 @@ public class HBasicTableUI extends BasicTableUI {
             int hoveredRow = table.rowAtPoint(point);
 
             // ── Détection resize de ligne ────────────────────────────────────────
-            // On avance par BLOC (une ligne normale, ou l'étendue complète d'une
-            // fusion verticale) plutôt que ligne par ligne — une fusion doit être
-            // vue comme une seule cellule, ses frontières internes ne sont jamais
-            // des bordures redimensionnables.
             int row = 0;
             while (row < table.getRowCount()) {
                 int blockEnd = resolveRowBlockEnd(row, hoveredCol);
@@ -2203,7 +2614,7 @@ public class HBasicTableUI extends BasicTableUI {
                 if (Math.abs(point.y - bordureBasse) <= RESIZE_TOLERANCE) {
                     table.setResizeRowIndex(blockEnd);
                     table.setResizeColIndex(-1);
-                    table.setCursor(Cursor.getPredefinedCursor(Cursor.S_RESIZE_CURSOR));
+                    table.updateRole(HCursors.Role.RESIZE_ROW);
                     return;
                 }
                 row = blockEnd + 1;
@@ -2219,7 +2630,7 @@ public class HBasicTableUI extends BasicTableUI {
                 if (Math.abs(point.x - bordureDroite) <= RESIZE_TOLERANCE) {
                     table.setResizeColIndex(blockEnd);
                     table.setResizeRowIndex(-1);
-                    table.setCursor(Cursor.getPredefinedCursor(Cursor.E_RESIZE_CURSOR));
+                    table.updateRole(HCursors.Role.RESIZE_COLUMN);
                     return;
                 }
                 col = blockEnd + 1;
@@ -2227,15 +2638,9 @@ public class HBasicTableUI extends BasicTableUI {
 
             table.setResizeRowIndex(-1);
             table.setResizeColIndex(-1);
-            switch (table.getInteractionMode()) {
-                case HTable.MODE_DRAW ->
-                        table.setCursor(Cursor.getPredefinedCursor(Cursor.CROSSHAIR_CURSOR));
-                case HTable.MODE_ERASE ->
-                        table.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-                default ->
-                        table.setCursor(Cursor.getDefaultCursor());
-            }
+            table.updateRole(table.roleForInteractionMode());
         }
+
 
         /**
          * Dernière ligne VUE du bloc (fusion ou ligne simple) couvrant
@@ -2350,7 +2755,7 @@ public class HBasicTableUI extends BasicTableUI {
                 int delta = e.getY() - resizeDragStartY;
                 table.setRowHeight(row, Math.max(20, resizeOriginalSize + delta));
                 resetRowState();
-                table.setCursor(Cursor.getDefaultCursor());
+                table.updateRole(table.roleForInteractionMode());
                 table.refreshUI();
                 return true;
             }
@@ -2371,7 +2776,8 @@ public class HBasicTableUI extends BasicTableUI {
                     }
                 }
                 resetColState();
-                table.setCursor(Cursor.getDefaultCursor());
+                table.updateRole(table.roleForInteractionMode());
+
                 table.refreshUI();
                 return true;
             }

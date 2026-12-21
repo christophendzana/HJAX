@@ -53,11 +53,11 @@ public class TableStructureIntegrity {
     }
 
     /**
-     * Plage VUE [début, fin] (inclusive) du bloc de colonnes solidaires qui
-     * contient viewCol : les colonnes reliées entre elles par des fusions de
-     * plus d'une colonne, par transitivité. Une colonne sans fusion horizontale
-     * forme un bloc de taille 1. Un bloc doit se déplacer d'un seul tenant pour
-     * que ses fusions survivent au drag & drop d'en-tête.
+     * Retourne les index [début, fin] (à l'écran) de toutes les colonnes liées
+     * à {@code viewCol} par des fusions horizontales.
+     *
+     * Si la colonne n'est pas fusionnée horizontalement, retourne simplement [viewCol, viewCol].
+     * Ce bloc doit être déplacé d'un seul coup lors d'un glisser-déposer pour ne pas casser les fusions.
      */
     public static int[] getColumnBlockRange(HTable t, int viewCol) {
         List<int[]> viewSpans = new ArrayList<>();
@@ -82,9 +82,10 @@ public class TableStructureIntegrity {
     }
 
     /**
-     * Agrandit la plage {viewCol, viewCol} tant qu'une fusion (plage vue
-     * [min, max]) la chevauche : c'est la fermeture transitive des liens entre
-     * colonnes. Séparée de getColumnBlockRange pour ne dépendre d'aucun tableau.
+     * Étend l'intervalle de départ [viewCol, viewCol] pour englober toutes les
+     * fusions qui le chevauchent, de proche en proche.
+     *
+     * Méthode isolée pour faciliter les tests sans avoir besoin d'une instance de tableau.
      */
     static int[] growRange(List<int[]> viewSpans, int viewCol) {
         int start = viewCol;
@@ -119,6 +120,23 @@ public class TableStructureIntegrity {
             modelCols[i] = t.toModelColumn(viewColStart + i);
         }
         return isContiguous(modelRows) && isContiguous(modelCols);
+    }
+
+    /**
+     * Plage [début, fin] (inclusive) du bloc de lignes solidaires qui contient
+     * row : les lignes reliées entre elles par des fusions de plus d'une ligne,
+     * par transitivité. Une ligne sans fusion verticale forme un bloc de taille
+     * 1. Indices MODÈLE, qui sont aussi les indices vue tant qu'aucun tri n'est
+     * actif (le déplacement de lignes n'est autorisé que dans ce cas).
+     */
+    public static int[] getRowBlockRange(HTable t, int row) {
+        List<int[]> spans = new ArrayList<>();
+        for (MergeRegion region : t.getStructureModel().getMergeRegions()) {
+            if (region.rowSpan > 1) {
+                spans.add(new int[]{region.originRow, region.lastRow()});
+            }
+        }
+        return growRange(spans, row);
     }
 
     /**

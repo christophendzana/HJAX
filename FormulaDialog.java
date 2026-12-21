@@ -4,22 +4,42 @@
  */
 package hsupertable.menu;
 
+import hsupertable.formula.FormulaEngine;
+import hsupertable.formula.FormulaFunction;
+import hsupertable.formula.FormulaResult;
 import java.awt.BorderLayout;
 import java.awt.Color;
+import java.awt.Component;
 import java.awt.Cursor;
 import java.awt.Dialog;
 import java.awt.Dimension;
 import java.awt.Font;
+import java.util.Objects;
 import javax.swing.BorderFactory;
+import javax.swing.DefaultListCellRenderer;
 import javax.swing.JButton;
 import javax.swing.JComboBox;
 import javax.swing.JDialog;
 import javax.swing.JLabel;
+import javax.swing.JList;
 import javax.swing.JPanel;
+import javax.swing.JTextArea;
 import javax.swing.JTextField;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 import static javax.swing.WindowConstants.DISPOSE_ON_CLOSE;
 
 /**
+ * Boîte de dialogue « Insérer une formule ».
+ *
+ * <p>
+ * Elle ne connaît AUCUNE fonction en dur : la liste « Insérer une fonction »
+ * est lue dans le {@link FormulaEngine} fourni. Ajouter une fonction au moteur
+ * (register) la fait donc apparaître ici sans modifier cette classe.
+ *
+ * <p>
+ * La syntaxe est vérifiée à chaque frappe : le bouton OK reste inactif tant
+ * que la formule est invalide, et la raison est affichée sous le champ.
  *
  * @author FIDELE
  */
@@ -41,9 +61,27 @@ public class FormulaDialog extends JDialog {
         private final JComboBox<String> numberFormatCombo;
 
         /**
-         * Liste des fonctions disponibles.
+         * Liste des fonctions disponibles (lues dans le moteur).
          */
-        private final JComboBox<String> functionCombo;
+        private final JComboBox<Object> functionCombo;
+
+        /**
+         * Moteur qui valide la syntaxe et fournit le catalogue de fonctions.
+         */
+        private final FormulaEngine engine;
+
+        /**
+         * Message de validation affiché sous le champ formule. Une zone de
+         * texte (et non un JLabel HTML) : son retour à la ligne suit la largeur
+         * réelle du composant, et le texte saisi par l'utilisateur qu'un
+         * message peut citer n'a pas à être échappé.
+         */
+        private final JTextArea statusArea = new JTextArea();
+
+        /**
+         * Bouton OK : actif seulement si la formule est valide.
+         */
+        private final JButton okBtn = new JButton("OK");
 
         /**
          * Formule finale saisie par l'utilisateur.
@@ -60,9 +98,13 @@ public class FormulaDialog extends JDialog {
          *
          * @param parent fenêtre parente
          * @param initialFormula formule pré-remplie (ex: "=SUM(ABOVE)")
+         * @param engine moteur du tableau : valide la syntaxe et fournit la
+         * liste des fonctions
          */
-        public FormulaDialog(java.awt.Window parent, String initialFormula) {
-            super(parent, "Formule", Dialog.ModalityType.APPLICATION_MODAL);
+        public FormulaDialog(java.awt.Window parent, String initialFormula,
+                FormulaEngine engine) {
+            super(parent, "Formule", ModalityType.APPLICATION_MODAL);
+            this.engine = Objects.requireNonNull(engine, "engine");
 
             setResizable(false);
             setDefaultCloseOperation(DISPOSE_ON_CLOSE);
@@ -108,9 +150,28 @@ public class FormulaDialog extends JDialog {
                     BorderFactory.createEmptyBorder(4, 8, 4, 8)));
             form.add(formulaField, gbc);
 
+            // ── Ligne 1 bis : validation de la syntaxe ────────────────────
+            gbc.gridx = 1;
+            gbc.gridy = 1;
+            gbc.weightx = 1;
+            gbc.insets = new java.awt.Insets(0, 0, 4, 8);
+            statusArea.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+            statusArea.setEditable(false);
+            statusArea.setFocusable(false);
+            statusArea.setOpaque(false);
+            statusArea.setBorder(null);
+            statusArea.setLineWrap(true);
+            statusArea.setWrapStyleWord(true);
+            // Taille FIXE (2 lignes, largeur du champ) : un message long passe
+            // à la ligne au lieu d'élargir ou de déformer la boîte, qui n'est
+            // pas redimensionnable. Le texte complet est en info-bulle.
+            statusArea.setPreferredSize(new Dimension(300, 34));
+            form.add(statusArea, gbc);
+            gbc.insets = new java.awt.Insets(6, 0, 6, 8);
+
             // ── Ligne 2 : Format de nombre ────────────────────────────────
             gbc.gridx = 0;
-            gbc.gridy = 1;
+            gbc.gridy = 2;
             gbc.weightx = 0;
             gbc.fill = java.awt.GridBagConstraints.NONE;
             JLabel formatLabel = new JLabel("Format de nombre :");
@@ -139,7 +200,7 @@ public class FormulaDialog extends JDialog {
 
             // ── Ligne 3 : Insérer une fonction ────────────────────────────
             gbc.gridx = 0;
-            gbc.gridy = 2;
+            gbc.gridy = 3;
             gbc.weightx = 0;
             gbc.fill = java.awt.GridBagConstraints.NONE;
             JLabel funcLabel = new JLabel("Insérer une fonction :");
@@ -150,21 +211,31 @@ public class FormulaDialog extends JDialog {
             gbc.gridx = 1;
             gbc.weightx = 1;
             gbc.fill = java.awt.GridBagConstraints.HORIZONTAL;
-            functionCombo = new JComboBox<>(new String[]{
-                "-- Sélectionner une fonction --",
-                "SUM()", "AVERAGE()", "COUNT()", "MAX()", "MIN()", "PRODUCT()",
-                "IF(;;)", "AND(;)", "OR(;)", "NOT()",
-                "ABS()", "INT()", "MOD(;)", "ROUND(;)", "SIGN()",
-                "DEFINED()", "TRUE", "FALSE"
-            });
+            functionCombo = new JComboBox<>();
+            functionCombo.addItem(FUNCTION_PLACEHOLDER);
+            for (FormulaFunction function : engine.getFunctions()) {
+                functionCombo.addItem(new FunctionItem(function));
+            }
             functionCombo.setFont(new Font("Segoe UI", Font.PLAIN, 13));
+            functionCombo.setRenderer(new DefaultListCellRenderer() {
+                @Override
+                public Component getListCellRendererComponent(JList<?> list,
+                        Object value, int index, boolean isSelected,
+                        boolean cellHasFocus) {
+                    JLabel label = (JLabel) super.getListCellRendererComponent(
+                            list, value, index, isSelected, cellHasFocus);
+                    // La description de la fonction s'affiche en info-bulle
+                    label.setToolTipText(value instanceof FunctionItem item
+                            && !item.description().isBlank()
+                            ? item.description() : null);
+                    return label;
+                }
+            });
 
             // Insertion de la fonction dans le champ formule au clic
             functionCombo.addActionListener(e -> {
-                String selected = (String) functionCombo.getSelectedItem();
-                if (selected != null
-                        && !selected.startsWith("--")) {
-                    insertIntoFormula(selected);
+                if (functionCombo.getSelectedItem() instanceof FunctionItem item) {
+                    insertIntoFormula(item.insertText());
                     functionCombo.setSelectedIndex(0);
                 }
             });
@@ -172,7 +243,7 @@ public class FormulaDialog extends JDialog {
 
             // ── Ligne 4 : Aide sur les arguments de position ──────────────
             gbc.gridx = 0;
-            gbc.gridy = 3;
+            gbc.gridy = 4;
             gbc.gridwidth = 2;
             gbc.fill = java.awt.GridBagConstraints.HORIZONTAL;
             JLabel hint = new JLabel(
@@ -201,7 +272,6 @@ public class FormulaDialog extends JDialog {
             cancelBtn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
             cancelBtn.addActionListener(e -> dispose());
 
-            JButton okBtn = new JButton("OK");
             okBtn.setFont(new Font("Segoe UI", Font.BOLD, 13));
             okBtn.setForeground(Color.WHITE);
             okBtn.setBackground(new Color(13, 110, 253));
@@ -219,6 +289,25 @@ public class FormulaDialog extends JDialog {
 
             getRootPane().setDefaultButton(okBtn);
 
+            // Validation de la syntaxe à chaque modification du champ
+            formulaField.getDocument().addDocumentListener(new DocumentListener() {
+                @Override
+                public void insertUpdate(DocumentEvent e) {
+                    refreshValidation();
+                }
+
+                @Override
+                public void removeUpdate(DocumentEvent e) {
+                    refreshValidation();
+                }
+
+                @Override
+                public void changedUpdate(DocumentEvent e) {
+                    refreshValidation();
+                }
+            });
+            refreshValidation();
+
             buttons.add(cancelBtn);
             buttons.add(okBtn);
             main.add(buttons, BorderLayout.SOUTH);
@@ -231,6 +320,84 @@ public class FormulaDialog extends JDialog {
             // Focus initial sur le champ formule, curseur en fin de texte
             formulaField.requestFocusInWindow();
             formulaField.setCaretPosition(formulaField.getText().length());
+        }
+
+        /**
+         * Texte de la première entrée de la liste (aucune fonction choisie).
+         */
+        private static final String FUNCTION_PLACEHOLDER
+                = "-- Sélectionner une fonction --";
+
+        /**
+         * Une fonction du catalogue, telle qu'affichée dans la liste : on y lit
+         * sa syntaxe (« IF(condition; si_vrai; si_faux) »), et on en déduit le
+         * texte à insérer.
+         */
+        private record FunctionItem(FormulaFunction function) {
+
+            String description() {
+                return function.description();
+            }
+
+            /**
+             * Texte inséré dans le champ : « NOM() » (curseur entre les
+             * parenthèses), ou « NOM » pour une constante comme TRUE.
+             */
+            String insertText() {
+                return function.callableWithoutParentheses()
+                        ? function.name() : function.name() + "()";
+            }
+
+            @Override
+            public String toString() {
+                return function.syntax();
+            }
+        }
+
+        /**
+         * Vérifie qu'un texte peut être enregistré comme formule de cellule :
+         * il doit commencer par « = », contenir une expression, et avoir une
+         * syntaxe valide pour ce moteur (parenthèses, plages, fonctions
+         * connues...).
+         *
+         * <p>
+         * Méthode statique et sans interface graphique : c'est la règle qui
+         * active ou non le bouton OK, utilisable et testable seule.
+         *
+         * @param engine le moteur du tableau
+         * @param text le texte saisi
+         * @return null si la formule est acceptable, sinon la raison du refus
+         */
+        public static String checkEntry(FormulaEngine engine, String text) {
+            String trimmed = text == null ? "" : text.trim();
+            if (trimmed.isEmpty() || trimmed.equals("=")) {
+                return "Saisissez une formule après le signe « = ».";
+            }
+            if (!trimmed.startsWith("=")) {
+                return "Une formule commence par « = ».";
+            }
+            FormulaResult result = engine.validate(trimmed);
+            return result.isError() ? result.getErrorMessage() : null;
+        }
+
+        /**
+         * Met à jour le message de validation et l'état du bouton OK.
+         */
+        private void refreshValidation() {
+            String text = formulaField.getText();
+            String problem = checkEntry(engine, text);
+            okBtn.setEnabled(problem == null);
+            statusArea.setToolTipText(problem);
+            if (problem == null) {
+                statusArea.setForeground(new Color(22, 101, 52));
+                statusArea.setText("✓ Syntaxe valide");
+            } else {
+                // Formule pas encore commencée : information neutre, pas erreur
+                boolean notStarted = text.trim().length() <= 1;
+                statusArea.setForeground(notStarted
+                        ? new Color(100, 116, 139) : new Color(185, 28, 28));
+                statusArea.setText(problem);
+            }
         }
 
         /**

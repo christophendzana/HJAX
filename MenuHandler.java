@@ -166,18 +166,22 @@ public class MenuHandler {
         String initial = (existing != null && !existing.isEmpty()) ? existing : suggestion;
 
         Window parent = SwingUtilities.getWindowAncestor(table);
-        FormulaDialog dialog = new FormulaDialog(parent, initial);
+        // Le dialogue lit le catalogue de fonctions et valide la syntaxe avec
+        // le moteur DE CE TABLEAU : OK n'est actif que pour une formule valide.
+        FormulaDialog dialog = new FormulaDialog(parent, initial,
+                table.getFormulaEngine());
         dialog.setVisible(true);
 
         if (dialog.isConfirmed()) {
-            String formula = dialog.getFormula();
-            if (formula != null && formula.startsWith("=")) {
-                table.setCellFormula(modelRow, modelCol, formula);
-            }
+            table.setCellFormula(modelRow, modelCol, dialog.getFormula());
         }
     }
 
     private String suggestFormula(int row, int col) {
+        // On ne suggère SUM que si le moteur de ce tableau la connaît
+        if (table.getFormulaEngine().findFunction("SUM").isEmpty()) {
+            return "=";
+        }
         TableModel model = table.getModel();
 
         boolean hasAbove = false;

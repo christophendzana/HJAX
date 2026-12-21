@@ -3,8 +3,8 @@ package hsupertable.model.structure;
 import hsupertable.model.CellStyle;
 import hsupertable.model.MergeRegion;
 import hsupertable.model.SubCellPath;
+
 import java.util.List;
-import hsupertable.model.structure.CellStructureListener;
 
 /**
  * Structure d'une HTable, en coordonnées MODÈLE : fusions, subdivisions,
@@ -150,6 +150,28 @@ public interface CellStructureModel {
     List<MergeRegion> rowsRemoved(int firstRow, int lastRow);
 
     List<MergeRegion> columnsRemoved(int firstCol, int lastCol);
+
+    /**
+     * Déplace les lignes [firstRow, lastRow] pour que firstRow se retrouve en
+     * toRow (mêmes conventions que DefaultTableModel.moveRow) ; les lignes
+     * qu'elles enjambent se décalent d'autant. Fusions, subdivisions et styles
+     * suivent leurs lignes.
+     *
+     * @throws IllegalArgumentException si une fusion est à cheval sur la
+     * frontière du déplacement (elle serait coupée) : le déplacement doit
+     * porter sur des blocs entiers de lignes solidaires.
+     */
+    void rowsMoved(int firstRow, int lastRow, int toRow);
+
+    /**
+     * Réordonne les colonnes : la colonne d'indice i devient la colonne
+     * newIndexOfColumn[i] (permutation de 0..n-1). Fusions, subdivisions et
+     * styles suivent leurs colonnes.
+     *
+     * @throws IllegalArgumentException si les colonnes d'une fusion ne restent
+     * pas côte à côte dans le même ordre (elle serait coupée ou retournée)
+     */
+    void columnsReordered(int[] newIndexOfColumn);
 
     /**
      * Efface fusions, subdivisions et styles.

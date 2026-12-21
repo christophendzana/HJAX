@@ -399,6 +399,85 @@ public class DefaultCellStructureModel implements CellStructureModel {
         fire(CellStructureEvent.Type.RESET, 0, 0, Integer.MAX_VALUE, Integer.MAX_VALUE);
     }
 
+    @Override
+    public void rowsMoved(int firstRow, int lastRow, int toRow) {
+        checkRange(firstRow, lastRow);
+        if (toRow == firstRow) {
+            return;
+        }
+        java.util.function.IntUnaryOperator rowMap = movedRowMap(firstRow, lastRow, toRow);
+        // On calcule tout avant de modifier quoi que ce soit : une fusion
+        // coupée par la frontière du déplacement fait échouer l'opération entière
+        List<MergeRegion> updated = new ArrayList<>(regions.size());
+        for (MergeRegion r : regions) {
+            int newOrigin = rowMap.applyAsInt(r.originRow);
+            for (int i = 1; i < r.rowSpan; i++) {
+                if (rowMap.applyAsInt(r.originRow + i) != newOrigin + i) {
+                    throw new IllegalArgumentException(
+                            "Une fusion est à cheval sur la frontière du déplacement : " + r);
+                }
+            }
+            updated.add(newOrigin == r.originRow ? r : r.translated(newOrigin - r.originRow, 0));
+        }
+        replaceRegions(updated);
+        remapNodes(rowMap, col -> col);
+        fire(CellStructureEvent.Type.SHIFTED, Math.min(firstRow, toRow), 0,
+                Integer.MAX_VALUE, Integer.MAX_VALUE);
+    }
+
+    @Override
+    public void columnsReordered(int[] newIndexOfColumn) {
+        java.util.function.IntUnaryOperator colMap = col
+                -> col >= 0 && col < newIndexOfColumn.length ? newIndexOfColumn[col] : col;
+        int firstChanged = -1;
+        for (int c = 0; c < newIndexOfColumn.length; c++) {
+            if (newIndexOfColumn[c] != c) {
+                firstChanged = c;
+                break;
+            }
+        }
+        if (firstChanged < 0) {
+            return; // permutation identité
+        }
+        // On calcule tout avant de modifier quoi que ce soit : une fusion
+        // coupée ou retournée fait échouer l'opération entière
+        List<MergeRegion> updated = new ArrayList<>(regions.size());
+        for (MergeRegion r : regions) {
+            int newOrigin = colMap.applyAsInt(r.originCol);
+            for (int i = 1; i < r.colSpan; i++) {
+                if (colMap.applyAsInt(r.originCol + i) != newOrigin + i) {
+                    throw new IllegalArgumentException(
+                            "Les colonnes d'une fusion ne restent pas côte à côte : " + r);
+                }
+            }
+            updated.add(newOrigin == r.originCol ? r : r.translated(0, newOrigin - r.originCol));
+        }
+        replaceRegions(updated);
+        remapNodes(row -> row, colMap);
+        fire(CellStructureEvent.Type.SHIFTED, 0, firstChanged, Integer.MAX_VALUE, Integer.MAX_VALUE);
+    }
+
+    /**
+     * Nouvelle position de chaque ligne après le déplacement des lignes
+     * [first, last] en to : le bloc se décale de (to - first), les lignes
+     * qu'il enjambe de sa hauteur dans l'autre sens, les autres ne bougent pas.
+     */
+    private static java.util.function.IntUnaryOperator movedRowMap(int first, int last, int to) {
+        int n = last - first + 1;
+        return row -> {
+            if (row >= first && row <= last) {
+                return row + (to - first);
+            }
+            if (to > first && row > last && row <= to + n - 1) {
+                return row - n; // le bloc descend : les lignes enjambées remontent
+            }
+            if (to < first && row >= to && row < first) {
+                return row + n; // le bloc monte : les lignes enjambées descendent
+            }
+            return row;
+        };
+    }
+
     private static int checkRange(int first, int last) {
         if (first < 0 || last < first) {
             throw new IllegalArgumentException("Intervalle invalide : " + first + ".." + last);
