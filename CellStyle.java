@@ -1,4 +1,4 @@
-package hsupertable.model;
+package hsupertable.style;
 
 import java.awt.Color;
 import java.awt.Insets;

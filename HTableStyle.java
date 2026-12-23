@@ -4,9 +4,10 @@
  */
 package hsupertable.style;
 
-import java.awt.Color;
-import java.awt.Font;
-import javax.swing.SwingConstants;
+import hsupertable.HTable;
+
+import javax.swing.*;
+import java.awt.*;
 
 /**
  * HSuperTableStyle - Énumération des styles prédéfinis pour le composant
