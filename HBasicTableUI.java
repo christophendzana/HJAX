@@ -6,9 +6,9 @@ import hsupertable.geometry.TableGeometry.InternalCellHit;
 import hsupertable.geometry.TableStructureIntegrity;
 import hsupertable.menu.HeaderContext;
 import hsupertable.menu.TableContext;
-import hsupertable.model.CellStyle;
-import hsupertable.model.MergeRegion;
-import hsupertable.model.SubCellPath;
+import hsupertable.style.CellStyle;
+import hsupertable.model.structure.MergeRegion;
+import hsupertable.model.structure.SubCellPath;
 import hsupertable.model.structure.CellNode;
 import hsupertable.model.structure.CellStructureModel;
 import hsupertable.style.HTableStyle;
@@ -26,6 +26,7 @@ import java.awt.*;
 import java.awt.event.*;
 import java.awt.geom.AffineTransform;
 import java.awt.image.BufferedImage;
+import java.util.List;
 
 /**
  * HBasicTableUI — Moteur de rendu visuel de HTable.
@@ -35,189 +36,72 @@ import java.awt.image.BufferedImage;
  */
 public class HBasicTableUI extends BasicTableUI {
 
-    // =========================================================================
-// HANDLERS D'INTERACTION — créés par installListeners(), retirés par
+    // SOMMAIRE (chercher le numéro suivi du titre)
+    //   1. CONSTANTES ET ÉTAT
+    //   2. CYCLE DE VIE DU UI
+    //   3. HANDLERS : FABRIQUES ET ACCÈS
+    //   4. NAVIGATION CLAVIER
+    //   5. PEINTURE DU TABLEAU ET DES CELLULES
+    //   6. SUPERPOSITIONS
+    //   7. RENDERERS ET PEINTRES
+    //   8. EN-TÊTES : CLIC, TRI ET FILTRE
+    //   9. DÉPLACEMENT DES COLONNES ET DES LIGNES
+    //  10. INTERACTIONS DANS LE TABLEAU
+
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // 1. CONSTANTES ET ÉTAT
+    //    Table installée, handlers, listeners et constantes de rendu.
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    // HANDLERS D'INTERACTION — créés par installListeners(), retirés par
 // uninstallListeners(). Chacun est produit par une factory protected,
 // comme createMouseInputListener() dans le vrai BasicTableUI : une
 // sous-classe peut remplacer un seul handler sans toucher aux autres.
-// =========================================================================
     protected HTable table;
+
     protected SelectionHandler selectionHandler;
+
     protected ResizeHandler resizeHandler;
+
     protected InternalCellHandler internalCellHandler;
+
     /** Contrôleur du déplacement de lignes par appui long. */
     protected RowDragHandler rowDragHandler;
+
     protected HeaderHandler headerHandler;
 
     /** Contrôleur du glisser-déposer des colonnes (blocs de colonnes fusionnées). */
     protected ColumnDragHandler columnDragHandler;
 
     protected MouseInputListener mouseInputListener;
+
     protected FocusListener focusListener;
 
-    // CONSTANTES DE RENDU
     private static final int CELL_PADDING_H = 12;  // padding horizontal par défaut
+
     private static final int CELL_PADDING_V = 6;   // padding vertical par défaut
+
     private static final int OVERLAY_ALPHA = 18;  // transparence des superpositions
 
     private static final int SORT_ICON_ZONE_WIDTH = 20;
 
     private static final Icon NEUTRAL_SORT_ICON = new NeutralSortIcon();
 
-    // RENDERER DE L'EN-TÊTE
     /**
-     * Renderer de l'en-tête — fond coloré, texte en gras, bordure basse.
+     * Renderer de repli (texte riche de HTable), enregistré sur Object, String,
+     * Integer et Double. On le reconnaît par IDENTITÉ : tout autre renderer
+     * (même une sous-classe de ModernCellRenderer) a été choisi par le
+     * développeur et doit être respecté.
      */
-    private class ModernHeaderRenderer extends DefaultTableCellRenderer {
+    private ModernCellRenderer fallbackRenderer;
 
-        private Icon sortIcon;
 
-        @Override
-        public Component getTableCellRendererComponent(JTable jTable, Object value,
-                                                       boolean isSelected, boolean hasFocus, int row, int column) {
+    // ═══════════════════════════════════════════════════════════════════════════
+    // 2. CYCLE DE VIE DU UI
+    //    Installation et désinstallation : tout ce qui est ajouté doit être retiré.
+    // ═══════════════════════════════════════════════════════════════════════════
 
-            super.getTableCellRendererComponent(jTable, value, isSelected,
-                    hasFocus, row, column);
-
-            if (!(jTable instanceof HTable)) {
-                sortIcon = null;
-                return this;
-            }
-
-            HTable t = (HTable) jTable;
-            HTableStyle style = t.getTableStyle();
-
-            // ── Récupération du HeaderStyle de cette colonne ──────────────────
-            HeaderStyle hs = t.findHeaderStyle(column).orElse(null);
-
-            // ── Couleur de fond ───────────────────────────────────────────────
-            // Priorité : HeaderStyle custom > style global
-            Color bg = (hs != null && hs.hasBackground())
-                    ? hs.getBackground()
-                    : (style != null ? style.getHeaderBackground() : Color.DARK_GRAY);
-            setBackground(bg);
-
-            // ── Couleur du texte ──────────────────────────────────────────────
-            Color fg = (hs != null && hs.hasForeground())
-                    ? hs.getForeground()
-                    : (style != null ? style.getHeaderForeground() : Color.WHITE);
-            setForeground(fg);
-
-            // ── Police ────────────────────────────────────────────────────────
-            // Si HeaderStyle custom existe, on construit la police depuis lui
-            // Sinon on utilise la police globale du style
-            Font baseFont = (style != null)
-                    ? style.getHeaderFont()
-                    : new Font("Segoe UI", Font.BOLD, 13);
-            Font font = (hs != null)
-                    ? hs.buildFont(baseFont)
-                    : baseFont;
-            setFont(font);
-
-            // ── Alignement ────────────────────────────────────────────────────
-            // Un seul stockage : le HeaderStyle (LEFT par défaut)
-            int align = t.getColumnHeaderAlignment(column);
-
-            // ── Bordure basse ─────────────────────────────────────────────────
-            Color borderColor = (style != null)
-                    ? style.getHeaderForeground().darker()
-                    : Color.DARK_GRAY;
-
-            setBorder(BorderFactory.createCompoundBorder(
-                    BorderFactory.createMatteBorder(0, 0, 2, 0, borderColor),
-                    BorderFactory.createEmptyBorder(10, CELL_PADDING_H, 10,
-                            CELL_PADDING_H + HTable.SORT_ICON_ZONE_WIDTH)
-            ));
-
-            SortOrder order = t.getViewColumnSortOrder(column);
-            sortIcon = (order == SortOrder.UNSORTED)
-                    ? NEUTRAL_SORT_ICON
-                    : new SortArrowIcon(order == SortOrder.ASCENDING, fg);
-
-            setOpaque(true);
-            return this;
-
-        }
-
-        @Override
-        protected void paintComponent(Graphics g) {
-            super.paintComponent(g);
-            if (sortIcon == null) {
-                return;
-            }
-            int zoneLeft = getWidth() - HTable.SORT_ICON_ZONE_WIDTH;
-            int x = zoneLeft + (HTable.SORT_ICON_ZONE_WIDTH - sortIcon.getIconWidth()) / 2;
-            int y = (getHeight() - sortIcon.getIconHeight()) / 2;
-            sortIcon.paintIcon(this, g, x, y);
-        }
-
-    }
-
-    // =========================================================================
-    // RENDERER DES CELLULES
-    // =========================================================================
-    /**
-     * Renderer principal des cellules.
-     *
-     * Il est appelé par paintCell() avec les dimensions réelles de la zone à
-     * peindre (qui peut couvrir plusieurs cellules si fusion). Il lit le
-     * HTableCellModel pour appliquer couleur, alignement et marges, puis
-     * délègue le dessin du texte à paintCellText() pour gérer la rotation.
-     */
-    private class ModernCellRenderer extends DefaultTableCellRenderer {
-
-        @Override
-        public Component getTableCellRendererComponent(JTable jTable, Object value,
-                                                       boolean isSelected, boolean hasFocus, int row, int column) {
-
-            super.getTableCellRendererComponent(jTable, value, isSelected, hasFocus, row, column);
-
-            if (!(jTable instanceof HTable)) {
-                setBackground(Color.WHITE);
-                setFont(new Font("Segoe UI", Font.PLAIN, 13));
-                return this;
-            }
-
-            HTable t = (HTable) jTable;
-            HTableStyle style = t.getTableStyle();
-
-            // Police et couleur de texte par défaut depuis le style
-            if (style != null) {
-                setFont(style.getCellFont());
-                setForeground(style.getCellForeground());
-            }
-
-            setOpaque(true);
-
-            // ── Couleur de fond ──────────────────────────────────────────────
-            // Priorité : couleur cellule custom > highlight > hover > sélection
-            //            > bande de couleur (colonnes) > alternance de lignes
-            setBackground(HTableColorResolver.resolveCellBackground(t, style, row, column));
-
-            // ── Couleur de texte custom ──────────────────────────────────────
-            CellStyle cellModel = t.getCellStyle(row, column);
-            if (cellModel != null && cellModel.hasForeground()) {
-                setForeground(cellModel.getForeground());
-            }
-
-            // ── Focus ────────────────────────────────────────────────────────
-            boolean isFocused = (row == t.getFocusedRow() && column == t.getFocusedColumn());
-            if (isFocused) {
-                setFont(getFont().deriveFont(Font.BOLD));
-            }
-
-            // Les marges et l'alignement sont appliqués dans paintCell()
-            // via les infos du CellStyle — pas ici, pour que la zone de
-            // peinture soit correcte même en cas de fusion.
-            setBorder(BorderFactory.createEmptyBorder());
-
-            return this;
-        }
-    }
-
-    // =========================================================================
-    // INSTALLATION DU UI
-    // =========================================================================
     @Override
     public void installUI(JComponent c) {
         // BasicTableUI.installUI() appelle lui-même installDefaults(),
@@ -235,14 +119,6 @@ public class HBasicTableUI extends BasicTableUI {
         super.uninstallUI(c);
         this.table = null;
     }
-
-    /**
-     * Renderer de repli (texte riche de HTable), enregistré sur Object, String,
-     * Integer et Double. On le reconnaît par IDENTITÉ : tout autre renderer
-     * (même une sous-classe de ModernCellRenderer) a été choisi par le
-     * développeur et doit être respecté.
-     */
-    private ModernCellRenderer fallbackRenderer;
 
     @Override
     protected void installDefaults() {
@@ -357,6 +233,12 @@ public class HBasicTableUI extends BasicTableUI {
         columnDragHandler = null;
     }
 
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // 3. HANDLERS : FABRIQUES ET ACCÈS
+    //    Points d'extension : surcharger un create*() pour changer un comportement.
+    // ═══════════════════════════════════════════════════════════════════════════
+
     protected SelectionHandler createSelectionHandler(HTable t) {
         return new SelectionHandler(t);
     }
@@ -404,7 +286,6 @@ public class HBasicTableUI extends BasicTableUI {
         };
     }
 
-    //GETTERS POUR LES HANDLERS
     public SelectionHandler getSelectionHandler() {
         return selectionHandler;
     }
@@ -420,6 +301,11 @@ public class HBasicTableUI extends BasicTableUI {
     public HeaderHandler getHeaderHandler() {
         return headerHandler;
     }
+
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // 4. NAVIGATION CLAVIER
+    // ═══════════════════════════════════════════════════════════════════════════
 
     @Override
     protected void installKeyboardActions() {
@@ -483,9 +369,33 @@ public class HBasicTableUI extends BasicTableUI {
         actionMap.put(extendName, new NavigateAction(dr, dc, true));
     }
 
-    // =========================================================================
-    // MÉTHODE PRINCIPALE DE PEINTURE
-    // =========================================================================
+    private class NavigateAction extends AbstractAction {
+
+        private final int dr;
+        private final int dc;
+        private final boolean extend;
+
+        NavigateAction(int dr, int dc, boolean extend) {
+            this.dr = dr;
+            this.dc = dc;
+            this.extend = extend;
+        }
+
+        @Override
+        public void actionPerformed(ActionEvent e) {
+            if (!extend && internalCellHandler.tryNavigateInternal(dr, dc)) {
+                return;
+            }
+            selectionHandler.navigate(dr, dc, extend);
+        }
+    }
+
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // 5. PEINTURE DU TABLEAU ET DES CELLULES
+    //    Orchestration : paint(), cellules, subdivisions, grille.
+    // ═══════════════════════════════════════════════════════════════════════════
+
     /**
      * Point d'entrée du rendu.On peint dans cet ordre : 1.Le fond du tableau
      * (couleur unie derrière tout) 2. Les cellules (en sautant les absorbées,
@@ -564,12 +474,12 @@ public class HBasicTableUI extends BasicTableUI {
         // Prévisualisation du trait crayon (mode dessiner)
         paintDrawPreview(g2, t);
         paintResizePreview(g2, t);
+        if (rowDragHandler != null) {
+            rowDragHandler.paintTriggers(g2);
+        }
         g2.dispose();
     }
 
-    // =========================================================================
-    // RENDU PRINCIPAL D'UNE CELLULE
-    // =========================================================================
     /**
      * Point d'entrée du rendu d'une cellule. Délègue au moteur de rendu
      * structurel (gestion des subdivisions internes).
@@ -591,9 +501,6 @@ public class HBasicTableUI extends BasicTableUI {
         paintCellStructure(g2, t, structure.getCellNode(modelRow, modelCol), cellRect, row, col, false);
     }
 
-    // =========================================================================
-    // MOTEUR DE RENDU STRUCTUREL (NORMAL + SUBDIVISIONS)
-    // =========================================================================
     /**
      * Rend une cellule en tenant compte de ses éventuelles subdivisions
      * internes.
@@ -709,9 +616,65 @@ public class HBasicTableUI extends BasicTableUI {
         cellG2.dispose();
     }
 
-    // =========================================================================
-// RENDU D'UNE SOUS-CELLULE INTERNE
-// =========================================================================
+    /**
+     * Dessine le quadrillage global du tableau — des lignes légères entre
+     * toutes les cellules. On saute les bordures qui passent à l'intérieur
+     * d'une zone fusionnée pour ne pas "couper" visuellement la fusion.
+     */
+    private void paintGlobalGrid(Graphics2D g2, HTable t,
+                                 int firstRow, int lastRow,
+                                 int firstCol, int lastCol) {
+
+        CellStructureModel structure = t.getStructureModel();
+        Color gridColor = t.getGridColor();
+        if (gridColor == null) {
+            gridColor = new Color(220, 220, 220);
+        }
+
+        g2.setColor(gridColor);
+        g2.setStroke(new BasicStroke(1f));
+
+        for (int row = firstRow; row <= lastRow; row++) {
+            for (int col = firstCol; col <= lastCol; col++) {
+
+                // On ne dessine rien pour les cellules absorbées
+                int modelRow = t.toModelRow(row);
+                int modelCol = t.toModelColumn(col);
+                if (structure.isAbsorbed(modelRow, modelCol)) {
+                    continue;
+                }
+                Rectangle r = TableGeometry.getCellBounds(t, row, col);
+
+                // Ligne du bas — seulement si on n'est pas dans une fusion
+                // qui continue vers le bas
+                g2.drawLine(r.x, r.y + r.height, r.x + r.width, r.y + r.height);
+
+                // Ligne de droite
+                g2.drawLine(r.x + r.width, r.y, r.x + r.width, r.y + r.height);
+            }
+        }
+    }
+
+    private boolean hasCustomEditorFor(HTable t, Class<?> valueClass) {
+        TableCellEditor editor = t.getDefaultEditor(valueClass);
+        return editor != null;
+    }
+
+    /**
+     * Active l'anticrénelage pour un rendu net sur tous les écrans.
+     */
+    private void applyRenderingHints(Graphics2D g2) {
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_LCD_HRGB);
+        g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+    }
+
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // 6. SUPERPOSITIONS
+    //    Survol, sélection, focus, aperçus de dessin et de redimensionnement.
+    // ═══════════════════════════════════════════════════════════════════════════
+
     private void paintInternalHover(Graphics2D g2, HTable t) {
 
         InternalCellHit hit = t.getHoveredInternalCell();
@@ -770,53 +733,6 @@ public class HBasicTableUI extends BasicTableUI {
         g2.setStroke(new BasicStroke(1f));
     }
 
-    // =========================================================================
-    // GRILLE GLOBALE
-    // =========================================================================
-    /**
-     * Dessine le quadrillage global du tableau — des lignes légères entre
-     * toutes les cellules. On saute les bordures qui passent à l'intérieur
-     * d'une zone fusionnée pour ne pas "couper" visuellement la fusion.
-     */
-    private void paintGlobalGrid(Graphics2D g2, HTable t,
-                                 int firstRow, int lastRow,
-                                 int firstCol, int lastCol) {
-
-        CellStructureModel structure = t.getStructureModel();
-        Color gridColor = t.getGridColor();
-        if (gridColor == null) {
-            gridColor = new Color(220, 220, 220);
-        }
-
-        g2.setColor(gridColor);
-        g2.setStroke(new BasicStroke(1f));
-
-        for (int row = firstRow; row <= lastRow; row++) {
-            for (int col = firstCol; col <= lastCol; col++) {
-
-                // On ne dessine rien pour les cellules absorbées
-                int modelRow = t.toModelRow(row);
-                int modelCol = t.toModelColumn(col);
-                if (structure.isAbsorbed(modelRow, modelCol)) {
-                    continue;
-                }
-                Rectangle r = TableGeometry.getCellBounds(t, row, col);
-
-                // Ligne du bas — seulement si on n'est pas dans une fusion
-                // qui continue vers le bas
-                g2.drawLine(r.x, r.y + r.height, r.x + r.width, r.y + r.height);
-
-                // Ligne de droite
-                g2.drawLine(r.x + r.width, r.y, r.x + r.width, r.y + r.height);
-            }
-        }
-    }
-
-    // =========================================================================
-    // SUPERPOSITIONS ET FOCUS
-    // =========================================================================
-
-
     /**
      * Dessine un liseré coloré autour de la cellule en focus. On le dessine en
      * dernier pour qu'il soit toujours visible par-dessus tout.
@@ -843,12 +759,6 @@ public class HBasicTableUI extends BasicTableUI {
         g2.setStroke(new BasicStroke(1f));
     }
 
-    // =========================================================================
-    // RÉSOLUTION DE LA COULEUR DE FOND
-    // =========================================================================
-    // =========================================================================
-    // UTILITAIRES
-    // =========================================================================
     /**
      * Dessine le trait de prévisualisation pendant le glisser en mode crayon.
      */
@@ -930,23 +840,172 @@ public class HBasicTableUI extends BasicTableUI {
         g2.setStroke(new BasicStroke(1f));
     }
 
-    private boolean hasCustomEditorFor(HTable t, Class<?> valueClass) {
-        TableCellEditor editor = t.getDefaultEditor(valueClass);
-        return editor != null;
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // 7. RENDERERS ET PEINTRES
+    //    Renderers Swing, puis bordures, couleurs et texte.
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    /**
+     * Renderer de l'en-tête — fond coloré, texte en gras, bordure basse.
+     */
+    private class ModernHeaderRenderer extends DefaultTableCellRenderer {
+
+        private Icon sortIcon;
+        private Icon filterIcon;
+
+        @Override
+        public Component getTableCellRendererComponent(JTable jTable, Object value,
+                                                       boolean isSelected, boolean hasFocus, int row, int column) {
+
+            super.getTableCellRendererComponent(jTable, value, isSelected,
+                    hasFocus, row, column);
+
+            if (!(jTable instanceof HTable)) {
+                sortIcon = null;
+                filterIcon = null;
+                return this;
+            }
+
+            HTable t = (HTable) jTable;
+            HTableStyle style = t.getTableStyle();
+
+            // ── Récupération du HeaderStyle de cette colonne ──────────────────
+            HeaderStyle hs = t.findHeaderStyle(column).orElse(null);
+
+            // ── Couleur de fond ───────────────────────────────────────────────
+            // Priorité : HeaderStyle custom > style global
+            Color bg = (hs != null && hs.hasBackground())
+                    ? hs.getBackground()
+                    : (style != null ? style.getHeaderBackground() : Color.DARK_GRAY);
+            setBackground(bg);
+
+            // ── Couleur du texte ──────────────────────────────────────────────
+            Color fg = (hs != null && hs.hasForeground())
+                    ? hs.getForeground()
+                    : (style != null ? style.getHeaderForeground() : Color.WHITE);
+            setForeground(fg);
+
+            // ── Police ────────────────────────────────────────────────────────
+            // Si HeaderStyle custom existe, on construit la police depuis lui
+            // Sinon on utilise la police globale du style
+            Font baseFont = (style != null)
+                    ? style.getHeaderFont()
+                    : new Font("Segoe UI", Font.BOLD, 13);
+            Font font = (hs != null)
+                    ? hs.buildFont(baseFont)
+                    : baseFont;
+            setFont(font);
+
+            // ── Alignement ────────────────────────────────────────────────────
+            // Un seul stockage : le HeaderStyle (LEFT par défaut)
+            int align = t.getColumnHeaderAlignment(column);
+
+            // ── Bordure basse ─────────────────────────────────────────────────
+            Color borderColor = (style != null)
+                    ? style.getHeaderForeground().darker()
+                    : Color.DARK_GRAY;
+
+            setBorder(BorderFactory.createCompoundBorder(
+                    BorderFactory.createMatteBorder(0, 0, 2, 0, borderColor),
+                    BorderFactory.createEmptyBorder(10, CELL_PADDING_H, 10,
+                            CELL_PADDING_H + HTable.SORT_ICON_ZONE_WIDTH
+                                    + (t.isFilteringEnabled() ? HTable.FILTER_ICON_ZONE_WIDTH : 0))
+            ));
+
+            SortOrder order = t.getViewColumnSortOrder(column);
+            sortIcon = (order == SortOrder.UNSORTED)
+                    ? NEUTRAL_SORT_ICON
+                    : new SortArrowIcon(order == SortOrder.ASCENDING, fg);
+
+            boolean filtered = t.getFilterModel().getFilter(t.toModelColumn(column)) != null;
+            filterIcon = t.isFilteringEnabled() ? new FilterIcon(filtered, fg) : null;
+
+            setOpaque(true);
+            return this;
+
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            super.paintComponent(g);
+            if (sortIcon == null) {
+                return;
+            }
+            int zoneLeft = getWidth() - HTable.SORT_ICON_ZONE_WIDTH;
+            int x = zoneLeft + (HTable.SORT_ICON_ZONE_WIDTH - sortIcon.getIconWidth()) / 2;
+            int y = (getHeight() - sortIcon.getIconHeight()) / 2;
+            sortIcon.paintIcon(this, g, x, y);
+            if (filterIcon != null) {
+                // L'entonnoir occupe la zone juste à gauche de celle du tri
+                filterIcon.paintIcon(this, g,
+                        zoneLeft - HTable.FILTER_ICON_ZONE_WIDTH
+                                + (HTable.FILTER_ICON_ZONE_WIDTH - filterIcon.getIconWidth()) / 2,
+                        (getHeight() - filterIcon.getIconHeight()) / 2);
+            }
+        }
+
     }
 
     /**
-     * Active l'anticrénelage pour un rendu net sur tous les écrans.
+     * Renderer principal des cellules.
+     *
+     * Il est appelé par paintCell() avec les dimensions réelles de la zone à
+     * peindre (qui peut couvrir plusieurs cellules si fusion). Il lit le
+     * HTableCellModel pour appliquer couleur, alignement et marges, puis
+     * délègue le dessin du texte à paintCellText() pour gérer la rotation.
      */
-    private void applyRenderingHints(Graphics2D g2) {
-        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-        g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_LCD_HRGB);
-        g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+    private class ModernCellRenderer extends DefaultTableCellRenderer {
+
+        @Override
+        public Component getTableCellRendererComponent(JTable jTable, Object value,
+                                                       boolean isSelected, boolean hasFocus, int row, int column) {
+
+            super.getTableCellRendererComponent(jTable, value, isSelected, hasFocus, row, column);
+
+            if (!(jTable instanceof HTable)) {
+                setBackground(Color.WHITE);
+                setFont(new Font("Segoe UI", Font.PLAIN, 13));
+                return this;
+            }
+
+            HTable t = (HTable) jTable;
+            HTableStyle style = t.getTableStyle();
+
+            // Police et couleur de texte par défaut depuis le style
+            if (style != null) {
+                setFont(style.getCellFont());
+                setForeground(style.getCellForeground());
+            }
+
+            setOpaque(true);
+
+            // ── Couleur de fond ──────────────────────────────────────────────
+            // Priorité : couleur cellule custom > highlight > hover > sélection
+            //            > bande de couleur (colonnes) > alternance de lignes
+            setBackground(HTableColorResolver.resolveCellBackground(t, style, row, column));
+
+            // ── Couleur de texte custom ──────────────────────────────────────
+            CellStyle cellModel = t.getCellStyle(row, column);
+            if (cellModel != null && cellModel.hasForeground()) {
+                setForeground(cellModel.getForeground());
+            }
+
+            // ── Focus ────────────────────────────────────────────────────────
+            boolean isFocused = (row == t.getFocusedRow() && column == t.getFocusedColumn());
+            if (isFocused) {
+                setFont(getFont().deriveFont(Font.BOLD));
+            }
+
+            // Les marges et l'alignement sont appliqués dans paintCell()
+            // via les infos du CellStyle — pas ici, pour que la zone de
+            // peinture soit correcte même en cas de fusion.
+            setBorder(BorderFactory.createEmptyBorder());
+
+            return this;
+        }
     }
 
-    //===========================================================================================================
-    // CLASSES INTERNES INTERNE ENCAPSULANT LES ALGORITHMES DE PEINTURES
-    //================================================================================================================
     /**
      * HTableBorderPainter — dessin des bordures personnalisées par côté, pour
      * une cellule normale/fusionnée (via son HSuperTableCellModel) ou pour une
@@ -1072,9 +1131,12 @@ public class HBasicTableUI extends BasicTableUI {
                 return Color.WHITE;
             }
 
-            if (t.isTotalRowEnabled() && row == t.getRowCount() - 1) {
+            // Dernière ligne du MODÈLE : un filtre ne doit pas déplacer le style « total »
+            if (t.isTotalRowEnabled()
+                    && t.convertRowIndexToModel(row) == t.getModel().getRowCount() - 1) {
                 return style.getTotalRowBackground();
             }
+
             if (t.isFirstColumnHighlighted() && col == 0) {
                 return style.getFirstColumnBackground();
             }
@@ -1278,18 +1340,47 @@ public class HBasicTableUI extends BasicTableUI {
         }
     }
 
-    //====================================================================================================
-    // CLASSES INTERNES REGROUPANT LES LOGIQUES DES HEADERS, REZISE, DE SELECTION, ET DE CELLULES INTERNES
-    // ON SAURA EXACTEMENT Où REGARDER EN CAS DE BUG CAR LES FONCTIONNALITES SONT REGROUPEES EN CLASSES
-    //=============================================================================================
-    /**
-     * Vrai si un glisser sur l'en-tête déplace les colonnes. Source unique de
-     * cette décision, partagée par HeaderHandler (qui s'abstient alors de
-     * sélectionner pendant le glisser) et ColumnDragHandler (qui déplace).
-     */
-    private static boolean canReorderColumns(HTable t) {
-        JTableHeader header = t.getTableHeader();
-        return header != null && header.isEnabled() && t.isColumnReorderingAllowed();
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // 8. EN-TÊTES : CLIC, TRI ET FILTRE
+    //    Zones de clic, cycle de tri, icônes.
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    /** Zones cliquables d'un en-tête. */
+    private enum HeaderZone {
+        SORT, FILTER, NONE
+    }
+
+    /** Seul endroit qui décide sur quelle icône d'en-tête se trouve le point. */
+    private HeaderZone headerZoneAt(Point point, int col) {
+        Rectangle r = table.getTableHeader().getHeaderRect(col);
+        int sortLeft = r.x + r.width - HTable.SORT_ICON_ZONE_WIDTH;
+        if (point.x > r.x + r.width) {
+            return HeaderZone.NONE;
+        }
+        if (point.x >= sortLeft) {
+            return table.isSortingEnabled() ? HeaderZone.SORT : HeaderZone.NONE;
+        }
+        if (table.isFilteringEnabled() && point.x >= sortLeft - HTable.FILTER_ICON_ZONE_WIDTH) {
+            return HeaderZone.FILTER;
+        }
+        return HeaderZone.NONE;
+    }
+
+    private void cycleSort(int viewCol) {
+        if (!table.isSortingEnabled()) {
+            return;
+        }
+        SortOrder current = table.getViewColumnSortOrder(viewCol);
+        int modelCol = table.toModelColumn(viewCol);
+        switch (current) {
+            case UNSORTED ->
+                    table.sortByColumn(modelCol, SortOrder.ASCENDING);
+            case ASCENDING ->
+                    table.sortByColumn(modelCol, SortOrder.DESCENDING);
+            case DESCENDING ->
+                    table.clearSort();
+        }
     }
 
     /**
@@ -1327,9 +1418,18 @@ public class HBasicTableUI extends BasicTableUI {
                 return;
             }
 
+            HeaderZone zone = headerZoneAt(e.getPoint(), col);
             if (e.getClickCount() == 1 && SwingUtilities.isLeftMouseButton(e)
-                    && isInSortIconZone(e.getPoint(), col)) {
-                cycleSort(col);
+                    && zone != HeaderZone.NONE) {
+                if (zone == HeaderZone.SORT) {
+                    cycleSort(col);
+                } else {
+                    table.showFilterPopup(col);
+                }
+                return;
+            }
+            // Un double-clic sur une icône ne doit pas renommer la colonne
+            if (SwingUtilities.isLeftMouseButton(e) && zone != HeaderZone.NONE) {
                 return;
             }
 
@@ -1354,8 +1454,8 @@ public class HBasicTableUI extends BasicTableUI {
                 return;
             }
 
-            if (isInSortIconZone(e.getPoint(), col)) {
-                return; // le clic sur l'icône se traite dans mouseClicked
+            if (headerZoneAt(e.getPoint(), col) != HeaderZone.NONE) {
+                return; // le clic sur une icône se traite dans mouseClicked
             }
 
             boolean extend = e.isShiftDown();
@@ -1417,10 +1517,124 @@ public class HBasicTableUI extends BasicTableUI {
         }
     }
 
+    private static class SortArrowIcon implements Icon {
 
-    // =========================================================================
+        private final boolean ascending;
+        private final Color color;
+
+        SortArrowIcon(boolean ascending, Color color) {
+            this.ascending = ascending;
+            this.color = color;
+        }
+
+        @Override
+        public void paintIcon(Component c, Graphics g, int x, int y) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g2.setColor(color);
+            int[] xs = {x, x + 8, x + 4};
+            int[] ys = ascending ? new int[]{y + 5, y + 5, y} : new int[]{y, y, y + 5};
+            g2.fillPolygon(xs, ys, 3);
+            g2.dispose();
+        }
+
+        @Override
+        public int getIconWidth() {
+            return 8;
+        }
+
+        @Override
+        public int getIconHeight() {
+            return 5;
+        }
+    }
+
+    /** Entonnoir : contour si la colonne n'est pas filtrée, plein sinon. */
+    private static class FilterIcon implements Icon {
+
+        private final boolean active;
+        private final Color color;
+
+        /** Fige l'état et la couleur à dessiner. */
+        FilterIcon(boolean active, Color color) {
+            this.active = active;
+            this.color = color;
+        }
+
+        /** Dessine l'entonnoir. */
+        @Override
+        public void paintIcon(Component c, Graphics g, int x, int y) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g2.setColor(color);
+            Polygon funnel = new Polygon(
+                    new int[]{x, x + 10, x + 6, x + 6, x + 4, x + 4},
+                    new int[]{y, y, y + 5, y + 10, y + 8, y + 5}, 6);
+            if (active) {
+                g2.fill(funnel);
+            }
+            g2.draw(funnel);
+            g2.dispose();
+        }
+
+        @Override
+        public int getIconWidth() {
+            return 11;
+        }
+
+        @Override
+        public int getIconHeight() {
+            return 11;
+        }
+    }
+
+    /**
+     * Icône neutre affichée sur toute colonne triable mais non triée — deux
+     * petits triangles gris clair (haut + bas), visibles dès l'affichage du
+     * tableau. Sans état propre : une seule instance partagée suffit.
+     */
+    private static class NeutralSortIcon implements Icon {
+
+        private static final Color COLOR = new Color(190, 190, 190);
+
+        @Override
+        public void paintIcon(Component c, Graphics g, int x, int y) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g2.setColor(COLOR);
+            g2.fillPolygon(new int[]{x, x + 8, x + 4}, new int[]{y + 3, y + 3, y}, 3);
+            g2.fillPolygon(new int[]{x, x + 8, x + 4}, new int[]{y + 7, y + 7, y + 10}, 3);
+            g2.dispose();
+        }
+
+        @Override
+        public int getIconWidth() {
+            return 8;
+        }
+
+        @Override
+        public int getIconHeight() {
+            return 10;
+        }
+    }
+
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // 9. DÉPLACEMENT DES COLONNES ET DES LIGNES
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    // ON SAURA EXACTEMENT Où REGARDER EN CAS DE BUG CAR LES FONCTIONNALITES SONT REGROUPEES EN CLASSES
+    /**
+     * Vrai si un glisser sur l'en-tête déplace les colonnes. Source unique de
+     * cette décision, partagée par HeaderHandler (qui s'abstient alors de
+     * sélectionner pendant le glisser) et ColumnDragHandler (qui déplace).
+     */
+    private static boolean canReorderColumns(HTable t) {
+        JTableHeader header = t.getTableHeader();
+        return header != null && header.isEnabled() && t.isColumnReorderingAllowed();
+    }
+
     // DÉPLACEMENT DES COLONNES PAR DRAG & DROP (blocs de colonnes fusionnées)
-    // =========================================================================
     /**
      * Réordonnancement des colonnes par glisser-déposer sur l'en-tête. Remplace
      * le drag natif de JTableHeader (désactivé dans installDefaults) : l'unité
@@ -1490,7 +1704,7 @@ public class HBasicTableUI extends BasicTableUI {
                 return;
             }
             int col = header.columnAtPoint(e.getPoint());
-            if (col < 0 || isInSortIconZone(e.getPoint(), col)) {
+            if (col < 0 || headerZoneAt(e.getPoint(), col) != HeaderZone.NONE) {
                 return;
             }
             int[] block = TableStructureIntegrity.getColumnBlockRange(table, col);
@@ -1675,9 +1889,7 @@ public class HBasicTableUI extends BasicTableUI {
         }
     }
 
-    // =========================================================================
     // DÉPLACEMENT DES LIGNES PAR APPUI LONG (blocs de lignes fusionnées)
-    // =========================================================================
     /**
      * Déplacement de lignes par appui long : l'utilisateur maintient le clic sur
      * une ligne sans bouger ; après le délai (2 s par défaut) le curseur devient
@@ -1690,12 +1902,6 @@ public class HBasicTableUI extends BasicTableUI {
      */
     public class RowDragHandler {
 
-        /** Durée par défaut de l'appui long avant que le déplacement s'active (ms). */
-        private static final int DEFAULT_HOLD_DELAY_MS = 2000;
-
-        /** Mouvement toléré pendant l'attente (px) : au-delà, c'est une sélection par glisser. */
-        private static final int HOLD_TOLERANCE = 5;
-
         /** Couleur du liseré du bloc détaché. */
         private static final Color ACCENT = new Color(13, 110, 253);
 
@@ -1705,20 +1911,14 @@ public class HBasicTableUI extends BasicTableUI {
         /** Calque transparent posé sur le tableau, où flotte le bloc détaché. */
         private final RowDragOverlay overlay = new RowDragOverlay();
 
-        /** Minuteur à un coup qui déclenche l'activation après l'appui long. */
-        private final javax.swing.Timer holdTimer;
+        /** Déclencheur historique, gardé à part pour setHoldDelay. */
+        private final LongPressRowDragTrigger longPress;
 
-        /** Durée de l'appui long avant activation (ms). */
-        private int holdDelayMs = DEFAULT_HOLD_DELAY_MS;
+        /** Façons de démarrer un drag, consultées dans l'ordre. */
+        private List<RowDragTrigger> triggers = List.of();
 
-        /** Vrai entre l'appui et le relâchement d'un clic gauche en attente ou en cours de drag. */
-        private boolean pressed;
-
-        /** Vrai quand l'appui long a abouti : le bloc flotte. */
+        /** Vrai quand un drag est en cours : le bloc flotte. */
         private boolean active;
-
-        /** Point de l'appui, pour mesurer le tremblement pendant l'attente. */
-        private Point pressPoint;
 
         /** Dernière ordonnée connue de la souris (coordonnées du tableau). */
         private int lastMouseY;
@@ -1746,18 +1946,23 @@ public class HBasicTableUI extends BasicTableUI {
 
         public RowDragHandler(HTable table) {
             this.table = table;
-            this.holdTimer = new javax.swing.Timer(DEFAULT_HOLD_DELAY_MS, e -> activate());
-            this.holdTimer.setRepeats(false);
+            this.longPress = new LongPressRowDragTrigger(this);
         }
 
-        /** Pose le calque sur le tableau. */
+        /** Déclencheurs actifs. Point d'extension pour en ajouter ou en retirer. */
+        protected List<RowDragTrigger> createTriggers() {
+            return List.of(longPress, new LeftEdgeRowDragTrigger(this, table));
+        }
+
+        /** Pose le calque sur le tableau et crée les déclencheurs. */
         public void install() {
+            triggers = createTriggers();
             table.add(overlay);
         }
 
         /** Arrête tout drag en cours et retire le calque. */
         public void dispose() {
-            holdTimer.stop();
+            cancelPending();
             if (active) {
                 finish();
             }
@@ -1766,7 +1971,7 @@ public class HBasicTableUI extends BasicTableUI {
 
         /** Règle la durée de l'appui long (ms), par exemple pour l'accessibilité. */
         public void setHoldDelay(int millis) {
-            this.holdDelayMs = Math.max(0, millis);
+            longPress.setHoldDelay(millis);
         }
 
         /** Vrai tant qu'un bloc de lignes est détaché. */
@@ -1774,45 +1979,60 @@ public class HBasicTableUI extends BasicTableUI {
             return active;
         }
 
-        /**
-         * Appui : on arme le minuteur si l'appui peut devenir un déplacement
-         * (clic gauche simple, mode normal, pas de tri, sur une ligne).
-         */
+        /** Vrai si un déplacement peut démarrer en ce point. */
+        public boolean canStartDrag(Point point) {
+            return !active
+                    && table.getInteractionMode() == HTable.MODE_NORMAL
+                    && table.isRowReorderAvailable()
+                    && table.rowAtPoint(point) >= 0;
+        }
+
+        /** Vrai si un déclencheur a pris l'appui pour lui. */
+        public boolean interceptPress(MouseEvent e) {
+            for (RowDragTrigger trigger : triggers) {
+                if (trigger.interceptPress(e)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public void handleMouseMoved(MouseEvent e) {
+            triggers.forEach(trigger -> trigger.mouseMoved(e));
+        }
+
+        public void handleMouseExited(MouseEvent e) {
+            triggers.forEach(trigger -> trigger.mouseExited(e));
+        }
+
+        public void paintTriggers(Graphics2D g) {
+            triggers.forEach(trigger -> trigger.paint(g));
+        }
+
+        /** Appui : chaque déclencheur repart de zéro et décide s'il s'arme. */
         public void handleMousePressed(MouseEvent e) {
             cancelPending();
-            if (!SwingUtilities.isLeftMouseButton(e) || e.getClickCount() != 1
-                    || table.getInteractionMode() != HTable.MODE_NORMAL
-                    || !table.isRowReorderAvailable()
-                    || table.rowAtPoint(e.getPoint()) < 0) {
-                return;
+            for (RowDragTrigger trigger : triggers) {
+                trigger.mousePressed(e);
             }
-            pressed = true;
-            pressPoint = e.getPoint();
-            lastMouseY = e.getY();
-            holdTimer.setInitialDelay(holdDelayMs);
-            holdTimer.restart();
         }
 
         /**
-         * Glissement : pendant l'attente, on absorbe le petit tremblement ; si la
-         * souris s'éloigne, l'appui n'était pas un appui long et on s'efface.
+         * Glissement : sans drag actif, les déclencheurs en attente décident.
          * Une fois le bloc détaché, il suit la souris et échange sa place avec
          * ses voisins.
          *
          * @return vrai si l'événement est consommé (pas de sélection par glisser)
          */
         public boolean handleMouseDragged(MouseEvent e) {
-            if (!pressed) {
-                return false;
+            if (!active) {
+                boolean consumed = false;
+                for (RowDragTrigger trigger : triggers) {
+                    consumed |= trigger.mouseDragged(e);
+                }
+                return consumed;
             }
             lastMouseY = e.getY();
-            if (!active) {
-                if (e.getPoint().distance(pressPoint) > HOLD_TOLERANCE) {
-                    cancelPending();
-                    return false;
-                }
-                return true;
-            }
             distance = lastMouseY - grabY;
             // Plusieurs échanges possibles si la souris a filé d'un coup
             while (swapWithNeighborIfNeeded()) {
@@ -1831,43 +2051,41 @@ public class HBasicTableUI extends BasicTableUI {
          */
         public boolean handleMouseReleased(MouseEvent e) {
             boolean wasActive = active;
-            holdTimer.stop();
+            cancelPending();
             if (active) {
                 finish();
             }
-            pressed = false;
             return wasActive;
         }
 
-        /** Abandonne l'attente de l'appui long sans toucher à un drag actif. */
+        /** Abandonne les attentes des déclencheurs sans toucher à un drag actif. */
         private void cancelPending() {
-            holdTimer.stop();
-            pressed = false;
+            triggers.forEach(RowDragTrigger::cancel);
         }
 
         /**
-         * L'appui a duré : on détache le bloc de lignes sous le point d'appui.
-         * Le curseur devient « flèches croisées » et le bloc se met à flotter.
+         * Détache le bloc de lignes situé sous anchor et le fait flotter.
+         *
+         * @param anchor point qui désigne la ligne à saisir
+         * @param mouseY ordonnée actuelle de la souris
+         * @return vrai si le drag a démarré
          */
-        private void activate() {
-            if (!pressed || active) {
-                return;
-            }
-            int row = table.rowAtPoint(pressPoint);
-            if (row < 0 || table.isResizingRow() || table.isResizingCol()
-                    || table.getInteractionMode() != HTable.MODE_NORMAL
-                    || !table.isRowReorderAvailable()
+        public boolean startDrag(Point anchor, int mouseY) {
+            if (!canStartDrag(anchor) || table.isResizingRow() || table.isResizingCol()
                     || (table.isEditing() && !table.getCellEditor().stopCellEditing())) {
-                pressed = false;
-                return;
+                return false;
             }
-            int[] block = TableStructureIntegrity.getRowBlockRange(table, row);
+
+            cancelPending(); // aucun déclencheur ne doit rester armé pendant le drag
+
+            int[] block = TableStructureIntegrity.getRowBlockRange(table, table.rowAtPoint(anchor));
             blockStart = block[0];
             blockEnd = block[1];
             table.clearSelection(); // le bloc flotte sans surbrillance de sélection
             table.setHoveredRow(-1); // le survol n'a plus de sens : les lignes vont bouger sous la souris
             snapshot = captureSnapshot();
-            grabY = lastMouseY;
+            lastMouseY = mouseY;
+            grabY = mouseY;
             distance = 0;
             active = true;
 
@@ -1879,6 +2097,7 @@ public class HBasicTableUI extends BasicTableUI {
             }
             table.setCursor(Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR));
             overlay.refresh();
+            return true;
         }
 
         /** Fin du drag : on retire le calque, le curseur et le cliché. */
@@ -1887,7 +2106,7 @@ public class HBasicTableUI extends BasicTableUI {
             snapshot = null;
             overlay.setVisible(false);
             table.setHoveredRow(-1); // recalculé au prochain mouvement de la souris
-            table.setCursor(Cursor.getDefaultCursor());
+            table.setCursor(table.getRoleCursor(table.roleForInteractionMode()));
             if (viewport != null) {
                 viewport.setScrollMode(savedScrollMode);
                 viewport = null;
@@ -2038,6 +2257,11 @@ public class HBasicTableUI extends BasicTableUI {
     }
 
 
+    // ═══════════════════════════════════════════════════════════════════════════
+    // 10. INTERACTIONS DANS LE TABLEAU
+    //    Souris, cellules internes, redimensionnement, sélection.
+    // ═══════════════════════════════════════════════════════════════════════════
+
     private static class TableMouseHandler implements MouseInputListener {
 
         private final HTable table;
@@ -2080,7 +2304,7 @@ public class HBasicTableUI extends BasicTableUI {
             selectionHandler.ensureAnchorFor(row, col);
             table.setFocusedCell(row, col);
 
-            TableGeometry.InternalCellHit internalHit = TableGeometry.getInternalCellAt(table, mousePos);
+            InternalCellHit internalHit = TableGeometry.getInternalCellAt(table, mousePos);
             if (internalHit != null && internalHit.isSubCell()) {
                 table.setFocusedInternalCell(internalHit);
                 table.setSelectedInternalCell(internalHit);
@@ -2111,6 +2335,10 @@ public class HBasicTableUI extends BasicTableUI {
             if (table.getInteractionMode() == HTable.MODE_NORMAL
                     && resizeHandler.handleMousePressed(e)) {
                 return;
+            }
+
+            if (rowDragHandler.interceptPress(e)) {
+                return; // drag démarré : ni sélection ni édition
             }
 
             if (internalCellHandler.tryHandleDoublePress(e)) {
@@ -2189,6 +2417,7 @@ public class HBasicTableUI extends BasicTableUI {
 
         @Override
         public void mouseMoved(MouseEvent e) {
+
             if (table.getInteractionMode() == HTable.MODE_NORMAL) {
                 resizeHandler.detectResize(e.getPoint());
             } else {
@@ -2209,10 +2438,12 @@ public class HBasicTableUI extends BasicTableUI {
                     if (row != table.getHoveredRow()) {
                         table.setHoveredRow(row);
                     }
-                    TableGeometry.InternalCellHit hit = TableGeometry.getInternalCellAt(table, e.getPoint());
+                    InternalCellHit hit = TableGeometry.getInternalCellAt(table, e.getPoint());
                     table.setHoveredInternalCell(hit);
                 }
             }
+
+            rowDragHandler.handleMouseMoved(e); // après detectResize, prioritaire
         }
 
         @Override
@@ -2221,6 +2452,7 @@ public class HBasicTableUI extends BasicTableUI {
 
         @Override
         public void mouseExited(MouseEvent e) {
+            rowDragHandler.handleMouseExited(e);
         }
 
         private boolean isValidCell(int row, int col) {
@@ -2290,7 +2522,7 @@ public class HBasicTableUI extends BasicTableUI {
         private boolean isDrawing = false;
 
         private Component activeSubCellEditorComponent;
-        private TableGeometry.InternalCellHit activeSubCellEditorHit;
+        private InternalCellHit activeSubCellEditorHit;
 
         public InternalCellHandler(HTable table) {
             this.table = table;
@@ -2324,7 +2556,7 @@ public class HBasicTableUI extends BasicTableUI {
                 return false;
             }
             Point point = e.getPoint();
-            TableGeometry.InternalCellHit hit = TableGeometry.getInternalCellAt(table, point);
+            InternalCellHit hit = TableGeometry.getInternalCellAt(table, point);
             // La gomme replie la subdivision qui contient la sous-cellule visée
             if (hit == null || !hit.isSubCell()) {
                 return false;
@@ -2354,7 +2586,7 @@ public class HBasicTableUI extends BasicTableUI {
             if (row >= 0 && col >= 0) {
                 table.setFocusedCell(row, col);
 
-                TableGeometry.InternalCellHit hit = TableGeometry.getInternalCellAt(table, e.getPoint());
+                InternalCellHit hit = TableGeometry.getInternalCellAt(table, e.getPoint());
                 table.setFocusedInternalCell(hit);
                 table.setSelectedInternalCell(hit);
             }
@@ -2420,7 +2652,7 @@ public class HBasicTableUI extends BasicTableUI {
 
         // ── Suivi du hit-testing interne (mode normal) ─────────────────────────
         public void updateInternalFocusOnPress(Point point) {
-            TableGeometry.InternalCellHit hit = TableGeometry.getInternalCellAt(table, point);
+            InternalCellHit hit = TableGeometry.getInternalCellAt(table, point);
 
             if (hit != null && hit.isSubCell()) {
                 table.setFocusedInternalCell(hit);
@@ -2440,7 +2672,7 @@ public class HBasicTableUI extends BasicTableUI {
             if (e.getClickCount() != 2) {
                 return false;
             }
-            TableGeometry.InternalCellHit hit = TableGeometry.getInternalCellAt(table, e.getPoint());
+            InternalCellHit hit = TableGeometry.getInternalCellAt(table, e.getPoint());
             if (hit != null && hit.isSubCell()) {
                 e.consume();
                 table.startInternalEdit(hit);
@@ -2455,7 +2687,7 @@ public class HBasicTableUI extends BasicTableUI {
          * toujours la colonne (row, col) du hit-testing, jamais la profondeur
          * de la sous-cellule.
          */
-        private void startEditForHit(TableGeometry.InternalCellHit hit) {
+        private void startEditForHit(InternalCellHit hit) {
             int row = table.getFocusedRow();
             int col = table.getFocusedColumn();
             Class<?> valueClass = table.getColumnClass(col);
@@ -2540,7 +2772,7 @@ public class HBasicTableUI extends BasicTableUI {
          * avec la navigation normale entre cellules).
          */
         public boolean tryNavigateInternal(int dr, int dc) {
-            TableGeometry.InternalCellHit focused = table.getFocusedInternalCell();
+            InternalCellHit focused = table.getFocusedInternalCell();
             if (focused == null || !focused.isSubCell()) {
                 return false;
             }
@@ -2562,8 +2794,8 @@ public class HBasicTableUI extends BasicTableUI {
                 }
 
                 if (target != null) {
-                    TableGeometry.InternalCellHit newHit
-                            = new TableGeometry.InternalCellHit(focused.row, focused.col, target);
+                    InternalCellHit newHit
+                            = new InternalCellHit(focused.row, focused.col, target);
                     table.setFocusedInternalCell(newHit);
                     table.setSelectedInternalCell(newHit);
                     return true;
@@ -2874,113 +3106,6 @@ public class HBasicTableUI extends BasicTableUI {
         private boolean isValidCell(int row, int col) {
             return row >= 0 && row < table.getRowCount()
                     && col >= 0 && col < table.getColumnCount();
-        }
-    }
-
-    private class NavigateAction extends AbstractAction {
-
-        private final int dr;
-        private final int dc;
-        private final boolean extend;
-
-        NavigateAction(int dr, int dc, boolean extend) {
-            this.dr = dr;
-            this.dc = dc;
-            this.extend = extend;
-        }
-
-        @Override
-        public void actionPerformed(ActionEvent e) {
-            if (!extend && internalCellHandler.tryNavigateInternal(dr, dc)) {
-                return;
-            }
-            selectionHandler.navigate(dr, dc, extend);
-        }
-    }
-
-    private static class SortArrowIcon implements Icon {
-
-        private final boolean ascending;
-        private final Color color;
-
-        SortArrowIcon(boolean ascending, Color color) {
-            this.ascending = ascending;
-            this.color = color;
-        }
-
-        @Override
-        public void paintIcon(Component c, Graphics g, int x, int y) {
-            Graphics2D g2 = (Graphics2D) g.create();
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            g2.setColor(color);
-            int[] xs = {x, x + 8, x + 4};
-            int[] ys = ascending ? new int[]{y + 5, y + 5, y} : new int[]{y, y, y + 5};
-            g2.fillPolygon(xs, ys, 3);
-            g2.dispose();
-        }
-
-        @Override
-        public int getIconWidth() {
-            return 8;
-        }
-
-        @Override
-        public int getIconHeight() {
-            return 5;
-        }
-    }
-
-    private boolean isInSortIconZone(Point point, int col) {
-        if (!table.isSortingEnabled()) {
-            return false; // pas d'icône dessinée, donc pas de zone cliquable non plus
-        }
-        Rectangle r = table.getTableHeader().getHeaderRect(col);
-        return point.x >= r.x + r.width - HTable.SORT_ICON_ZONE_WIDTH && point.x <= r.x + r.width;
-    }
-
-    private void cycleSort(int viewCol) {
-        if (!table.isSortingEnabled()) {
-            return;
-        }
-        SortOrder current = table.getViewColumnSortOrder(viewCol);
-        int modelCol = table.toModelColumn(viewCol);
-        switch (current) {
-            case UNSORTED ->
-                    table.sortByColumn(modelCol, SortOrder.ASCENDING);
-            case ASCENDING ->
-                    table.sortByColumn(modelCol, SortOrder.DESCENDING);
-            case DESCENDING ->
-                    table.clearSort();
-        }
-    }
-
-    /**
-     * Icône neutre affichée sur toute colonne triable mais non triée — deux
-     * petits triangles gris clair (haut + bas), visibles dès l'affichage du
-     * tableau. Sans état propre : une seule instance partagée suffit.
-     */
-    private static class NeutralSortIcon implements Icon {
-
-        private static final Color COLOR = new Color(190, 190, 190);
-
-        @Override
-        public void paintIcon(Component c, Graphics g, int x, int y) {
-            Graphics2D g2 = (Graphics2D) g.create();
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            g2.setColor(COLOR);
-            g2.fillPolygon(new int[]{x, x + 8, x + 4}, new int[]{y + 3, y + 3, y}, 3);
-            g2.fillPolygon(new int[]{x, x + 8, x + 4}, new int[]{y + 7, y + 7, y + 10}, 3);
-            g2.dispose();
-        }
-
-        @Override
-        public int getIconWidth() {
-            return 8;
-        }
-
-        @Override
-        public int getIconHeight() {
-            return 10;
         }
     }
 
