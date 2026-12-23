@@ -1,6 +1,5 @@
-package hsupertable.model;
+package hsupertable.model.structure;
 
-import hsupertable.model.structure.CellNode;
 import java.util.Arrays;
 
 /**

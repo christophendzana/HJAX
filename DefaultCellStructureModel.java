@@ -1,9 +1,6 @@
-package hsupertable.model;
+package hsupertable.model.structure;
 
-import hsupertable.model.structure.CellNode;
-import hsupertable.model.structure.CellStructureEvent;
-import hsupertable.model.structure.CellStructureListener;
-import hsupertable.model.structure.CellStructureModel;
+import hsupertable.style.CellStyle;
 
 import java.util.*;
 

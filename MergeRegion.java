@@ -1,4 +1,4 @@
-package hsupertable.model;
+package hsupertable.model.structure;
 
 import java.util.Objects;
 

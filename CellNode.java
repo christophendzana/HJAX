@@ -1,6 +1,6 @@
 package hsupertable.model.structure;
 
-import hsupertable.model.CellStyle;
+import hsupertable.style.CellStyle;
 
 /**
  * Un nœud de la structure d'une cellule, en lecture. La racine d'une case de

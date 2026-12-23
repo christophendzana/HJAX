@@ -1,8 +1,6 @@
 package hsupertable.model.structure;
 
-import hsupertable.model.CellStyle;
-import hsupertable.model.MergeRegion;
-import hsupertable.model.SubCellPath;
+import hsupertable.style.CellStyle;
 
 import java.util.List;
 
