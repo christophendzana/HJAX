@@ -1,4 +1,4 @@
-package hsupertable;
+package hsupertable.sorting;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
