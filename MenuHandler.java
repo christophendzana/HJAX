@@ -1,19 +1,19 @@
 package hsupertable.menu;
 
 import hcomponents.HMenu;
-import hsupertable.HTable;
-import hsupertable.model.SubCellPath;
-import hsupertable.model.structure.CellNode;
 import hcomponents.HMenuItem;
 import hcomponents.HPopupMenu;
-import javax.swing.table.TableModel;
+import hsupertable.HTable;
+import hsupertable.model.structure.CellNode;
+import hsupertable.model.structure.SubCellPath;
 
 import javax.swing.*;
+import javax.swing.table.JTableHeader;
+import javax.swing.table.TableModel;
 import java.awt.*;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import javax.swing.table.JTableHeader;
 
 /**
  * HTableContextMenuHandler — porte les actions par défaut et
@@ -658,6 +658,25 @@ public class MenuHandler {
             @Override
             public void perform(HeaderContext ctx) {
                 ctx.table.startHeaderEdit(ctx.columnIndex);
+            }
+        });
+
+        // ── FILTRER ───────────────────────────────────────────────────────────
+        headerActions.add(new HeaderAction("Filtrer…") {
+            @Override
+            public boolean isVisible(HeaderContext ctx) {
+                return ctx.table.isFilteringEnabled();
+            }
+
+            @Override
+            public boolean isEnabled(HeaderContext ctx) {
+                return ctx.columnIndex >= 0;
+            }
+
+            @Override
+            public void perform(HeaderContext ctx) {
+                // Après la fermeture du menu d'en-tête
+                SwingUtilities.invokeLater(() -> ctx.table.showFilterPopup(ctx.columnIndex));
             }
         });
 
