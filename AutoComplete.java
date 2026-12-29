@@ -1,19 +1,24 @@
-package hsupertable;
+package hsupertable.completion;
 
+import hcomponents.HList;
 import hcomponents.HWindow;
+import hcomponents.models.HListModel;
+import hcomponents.view.styles.HListTheme;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
 import javax.swing.border.LineBorder;
-import javax.swing.event.AncestorEvent;
-import javax.swing.event.AncestorListener;
-import javax.swing.event.DocumentEvent;
-import javax.swing.event.DocumentListener;
+import javax.swing.event.*;
+import javax.swing.text.BadLocationException;
+import javax.swing.text.Document;
 import javax.swing.text.JTextComponent;
 import java.awt.*;
 import java.awt.event.*;
+import java.awt.geom.Rectangle2D;
+import java.beans.PropertyChangeListener;
 import java.util.Collection;
 import java.util.List;
+import java.util.TreeSet;
 import java.util.function.Supplier;
 
 /**
@@ -31,13 +36,13 @@ public class AutoComplete {
     private static final Color ACCENT = new Color(217, 221, 231);
 
     // Le champ de texte (ex: JTextField) sur lequel l'auto-complétion est activée et où l'utilisateur tape.
-    private final JTextComponent field;
+    private JTextComponent field; // null tant que rien n'est branché
 
     // Le modèle de données interne qui stocke et gère la liste des suggestions filtrées à afficher.
-    private final DefaultListModel<String> listModel = new DefaultListModel<>();
+    private final HListModel<String> listModel = new HListModel<>();
 
     // Le composant graphique qui affiche visuellement les suggestions contenues dans le 'listModel'.
-    private final JList<String> list = new JList<>(listModel);
+    private final HList<String> list = new HList<>(listModel);
 
     // La fenêtre flottante (sans bordure ni barre de titre) qui apparaît sous le champ de texte pour afficher la JList.
     private HWindow popup;
@@ -58,56 +63,87 @@ public class AutoComplete {
 
     private int maxSuggestions = 15;
 
+    private GhostText ghost; // lié au champ branché
+    private String ghostSuggestion;
+    private int anchor; // position du curseur pour laquelle on propose
+    private boolean traversalKeysEnabled; // réglage d'origine du champ
+
     // Vrai pendant qu'on écrit nous-mêmes dans le champ (évite de se rappeler soi-même)
     private boolean adjusting;
 
-    private AutoComplete(JTextComponent field) {
-        this.field = field;
-        field.putClientProperty(CLIENT_KEY, this);
+    public AutoComplete() {
         initList();
-        initFieldListeners();
+        list.setHTheme(new HListTheme(new Color(183, 206, 214)));
     }
 
     // ── API publique ─────────────────────────────────────────────────────────
     /**
-     * Branche la complétion sur le champ. Sans effet (renvoie l'instance
-     * existante) si le champ est déjà équipé.
+     * Branche la complétion sur un champ, après avoir détaché le précédent.
+     * null détache. Un champ n'a jamais qu'une complétion à la fois.
      */
-    public static AutoComplete install(JTextComponent field) {
-        AutoComplete existing = of(field);
-        return existing != null ? existing : new AutoComplete(field);
+    public void setComponent(JTextComponent component) {
+        if (component == field) {
+            return;
+        }
+        detach();
+        if (component != null) {
+            attach(component);
+        }
     }
 
-    /**
-     * Instance branchée sur ce champ, ou null s'il n'a jamais été équipé.
-     */
-    public static AutoComplete of(JTextComponent field) {
-        return (AutoComplete) field.getClientProperty(CLIENT_KEY);
+    /** Champ branché, ou null. */
+    public JTextComponent getComponent() {
+        return field;
     }
 
-    /**
-     * Démarre une session d'édition : la source est interrogée à chaque
-     * frappe, donc toujours à jour.
-     */
-    public void begin(Supplier<? extends Collection<String>> source) {
+    /** Valeurs proposées, relues à chaque frappe. null : aucune proposition. */
+    public void setSource(Supplier<? extends Collection<String>> source) {
         this.source = source;
         hide();
     }
 
-    /**
-     * Termine la session : plus aucune suggestion tant qu'on n'appelle pas
-     * begin() à nouveau.
-     */
-    public void end() {
-        this.source = null;
-        hide();
-    }
-
-    /**
-     * Nombre maximum de suggestions affichées (8 par défaut).
-     */
+    /** Nombre maximum de suggestions affichées (15 par défaut). */
     public void setMaxSuggestions(int maxSuggestions) {
         this.maxSuggestions = Math.max(1, maxSuggestions);
+    }
+
+    // ── Branchement ──────────────────────────────────────────────────────────
+    private void attach(JTextComponent component) {
+        if (component.getClientProperty(CLIENT_KEY) instanceof AutoComplete other) {
+            other.setComponent(null);
+        }
+        field = component;
+        field.putClientProperty(CLIENT_KEY, this);
+        ghost = new GhostText(field);
+        traversalKeysEnabled = field.getFocusTraversalKeysEnabled();
+
+        field.addCaretListener(caretListener);
+        field.getDocument().addDocumentListener(documentListener);
+        field.addPropertyChangeListener("document", documentSwapListener);
+        field.addKeyListener(keyListener);
+        field.addFocusListener(focusListener);
+        field.addComponentListener(componentListener);
+        field.addAncestorListener(ancestorListener);
+    }
+
+    /** Rend le champ tel qu'il était : tout ce qu'attach() ajoute est retiré ici. */
+    private void detach() {
+        if (field == null) {
+            return;
+        }
+        hide(); // ferme la liste, efface le texte gris, rétablit Tab
+
+        field.removeCaretListener(caretListener);
+        field.getDocument().removeDocumentListener(documentListener);
+        field.removePropertyChangeListener("document", documentSwapListener);
+        field.removeKeyListener(keyListener);
+        field.removeFocusListener(focusListener);
+        field.removeComponentListener(componentListener);
+        field.removeAncestorListener(ancestorListener);
+
+        field.putClientProperty(CLIENT_KEY, null);
+        ghost = null;
+        field = null;
     }
 
     // ── Initialisation ───────────────────────────────────────────────────────
@@ -141,100 +177,194 @@ public class AutoComplete {
         });
     }
 
-    /**
-     * Écoute du champ : frappe, clavier, perte de focus, déplacement ou
-     * disparition (le popup ne doit jamais rester orphelin).
-     */
-    private void initFieldListeners() {
-        field.getDocument().addDocumentListener(new DocumentListener() {
-            @Override
-            public void insertUpdate(DocumentEvent e) {
-                onTextChanged();
-            }
+    // ── Écouteurs ────────────────────────────────────────────────────────────
+    // Conservés en champs : il faut la même référence pour pouvoir les retirer.
+    private final CaretListener caretListener = e -> {
+        if (ghostSuggestion != null) {
+            syncTraversalKeys();
+            field.repaint();
+        }
+        if (isWordMode()) {
+            // Différé : lors d'une frappe, le recalcul doit passer avant ce contrôle
+            SwingUtilities.invokeLater(this::hideIfCaretLeft);
+        }
+    };
 
-            @Override
-            public void removeUpdate(DocumentEvent e) {
-                onTextChanged();
-            }
+    private final DocumentListener documentListener = new DocumentListener() {
+        @Override
+        public void insertUpdate(DocumentEvent e) {
+            onTextChanged();
+        }
 
-            @Override
-            public void changedUpdate(DocumentEvent e) {
-            }
-        });
+        @Override
+        public void removeUpdate(DocumentEvent e) {
+            onTextChanged();
+        }
 
-        // Un KeyListener passe avant les raccourcis (InputMap) : en consommant
-        // l'événement, on prend la main sans toucher aux actions de la table,
-        // et en ne le consommant pas on la lui laisse intacte.
-        field.addKeyListener(new KeyAdapter() {
-            @Override
-            public void keyPressed(KeyEvent e) {
-                onKeyPressed(e);
-            }
-        });
+        @Override
+        public void changedUpdate(DocumentEvent e) {
+        }
+    };
 
-        field.addFocusListener(new FocusAdapter() {
-            @Override
-            public void focusLost(FocusEvent e) {
-                hide();
-            }
-        });
+    // setDocument() remplace le modèle du champ : l'écoute doit le suivre
+    private final PropertyChangeListener documentSwapListener = e -> {
+        if (e.getOldValue() instanceof Document old) {
+            old.removeDocumentListener(documentListener);
+        }
+        if (e.getNewValue() instanceof Document current) {
+            current.addDocumentListener(documentListener);
+        }
+        hide();
+    };
 
-        field.addComponentListener(new ComponentAdapter() {
-            @Override
-            public void componentHidden(ComponentEvent e) {
-                hide();
-            }
+    // Un KeyListener passe avant les raccourcis (InputMap) : en consommant
+    // l'événement, on prend la main sans toucher aux actions de l'hôte.
+    private final KeyListener keyListener = new KeyAdapter() {
+        @Override
+        public void keyPressed(KeyEvent e) {
+            onKeyPressed(e);
+        }
+    };
 
-            @Override
-            public void componentMoved(ComponentEvent e) {
-                hide();
-            }
+    private final FocusListener focusListener = new FocusAdapter() {
+        @Override
+        public void focusLost(FocusEvent e) {
+            hide();
+        }
+    };
 
-            @Override
-            public void componentResized(ComponentEvent e) {
-                hide();
-            }
-        });
+    private final ComponentListener componentListener = new ComponentAdapter() {
+        @Override
+        public void componentHidden(ComponentEvent e) {
+            hide();
+        }
 
-        // Défilement du tableau : le champ ne bouge pas dans son parent mais
-        // bouge à l'écran, ce que seul un AncestorListener signale.
-        field.addAncestorListener(new AncestorListener() {
-            @Override
-            public void ancestorAdded(AncestorEvent event) {
-            }
+        @Override
+        public void componentMoved(ComponentEvent e) {
+            onLayoutChanged();
+        }
 
-            @Override
-            public void ancestorRemoved(AncestorEvent event) {
-                hide();
-            }
+        @Override
+        public void componentResized(ComponentEvent e) {
+            onLayoutChanged();
+        }
+    };
 
-            @Override
-            public void ancestorMoved(AncestorEvent event) {
-                hide();
-            }
-        });
-    }
+    // Défilement : le champ ne bouge pas dans son parent mais bouge à l'écran
+    private final AncestorListener ancestorListener = new AncestorListener() {
+        @Override
+        public void ancestorAdded(AncestorEvent event) {
+        }
+
+        @Override
+        public void ancestorRemoved(AncestorEvent event) {
+            hide();
+        }
+
+        @Override
+        public void ancestorMoved(AncestorEvent event) {
+            onLayoutChanged();
+        }
+    };
 
     // ── Réactions ────────────────────────────────────────────────────────────
     /**
-     * Le texte a changé : on recalcule les suggestions, sauf si c'est nous qui
-     * écrivons, s'il n'y a pas de session ou si le champ n'a pas le focus
-     * (setText programmatique au début d'une édition).
+     * Le texte a changé. Le recalcul est différé : à ce stade, le curseur
+     * n'a pas encore été déplacé.
      */
     private void onTextChanged() {
-        if (adjusting || source == null || !field.hasFocus()) {
+        if (adjusting) {
             return;
         }
-        String typed = field.getText();
-        if (typed == null || typed.isEmpty()) {
+        clearGhost();
+        if (source == null || !field.hasFocus()) {
+            return; // notamment un setText programmatique en début d'édition
+        }
+        SwingUtilities.invokeLater(this::refresh);
+    }
+
+    private void refresh() {
+        if (field == null || source == null || !field.hasFocus()) {
+            return;
+        }
+        clearGhost();
+        String typed = typedPrefix();
+        if (typed.isEmpty()) {
             hide();
             return;
         }
+        anchor = isWordMode() ? field.getCaretPosition() : field.getDocument().getLength();
         List<String> matches = findMatches(typed);
         if (matches.isEmpty()) {
             hide();
+        } else if (matches.size() == 1 && matches.get(0).length() > typed.length()
+                && isEndOfLine(anchor)) {
+            showGhost(typed, matches.get(0));
         } else {
             show(matches);
+        }
+    }
+
+    // ── Texte : champ entier ou mot en cours ─────────────────────────────────
+    /** Un JTextField contient une valeur ; les autres composants, du texte. */
+    private boolean isWordMode() {
+        return !(field instanceof JTextField);
+    }
+
+    /** Ce que la suggestion doit compléter ; vide s'il n'y a rien à proposer. */
+    private String typedPrefix() {
+        if (!isWordMode()) {
+            String text = field.getText();
+            return text == null ? "" : text;
+        }
+        if (field.getSelectionStart() != field.getSelectionEnd()) {
+            return "";
+        }
+        // Lu dans le Document : ses positions sont celles du curseur
+        String text = documentText(0, field.getDocument().getLength());
+        int caret = field.getCaretPosition();
+        if (caret < text.length() && isWordChar(text.codePointAt(caret))) {
+            return ""; // curseur au milieu d'un mot
+        }
+        int start = caret;
+        while (start > 0 && isWordChar(text.codePointBefore(start))) {
+            start -= Character.charCount(text.codePointBefore(start));
+        }
+        return text.substring(start, caret);
+    }
+
+    private static boolean isWordChar(int c) {
+        return Character.isLetterOrDigit(c) || c == '-';
+    }
+
+    private boolean isEndOfLine(int offset) {
+        return offset >= field.getDocument().getLength() || "\n".equals(documentText(offset, 1));
+    }
+
+    private String documentText(int offset, int length) {
+        try {
+            return field.getDocument().getText(offset, length);
+        } catch (BadLocationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private void hideIfCaretLeft() {
+        if (field != null && (isPopupVisible() || ghostSuggestion != null)
+                && field.getCaretPosition() != anchor) {
+            hide();
+        }
+    }
+
+    /**
+     * Une valeur seule : on ferme. Un texte multiligne grandit et défile
+     * pendant la frappe : la liste suit le curseur.
+     */
+    private void onLayoutChanged() {
+        if (!isWordMode()) {
+            hide();
+        } else if (isPopupVisible()) {
+            placePopup();
         }
     }
 
@@ -242,6 +372,12 @@ public class AutoComplete {
      * Navigation clavier quand le popup est ouvert.
      */
     private void onKeyPressed(KeyEvent e) {
+
+        if (ghost.isShown()) {
+            onGhostKeyPressed(e);
+            return;
+        }
+
         if (!isPopupVisible()) {
             return;
         }
@@ -274,6 +410,44 @@ public class AutoComplete {
         }
     }
 
+    private void onGhostKeyPressed(KeyEvent e) {
+        if (e.getModifiersEx() != 0) {
+            return;
+        }
+        switch (e.getKeyCode()) {
+            case KeyEvent.VK_TAB, KeyEvent.VK_RIGHT, KeyEvent.VK_KP_RIGHT -> {
+                accept(ghostSuggestion);
+                e.consume();
+            }
+            case KeyEvent.VK_ESCAPE -> {
+                clearGhost();
+                e.consume();
+            }
+            default -> {
+            }
+        }
+    }
+
+    private void showGhost(String typed, String suggestion) {
+        hidePopup();
+        ghostSuggestion = suggestion;
+        ghost.show(suggestion.substring(typed.length()), anchor);
+        syncTraversalKeys();
+    }
+
+    private void clearGhost() {
+        if (ghostSuggestion != null) {
+            ghostSuggestion = null;
+            ghost.clear();
+            syncTraversalKeys();
+        }
+    }
+
+    /** Tab doit arriver au champ seulement quand il peut accepter le texte gris. */
+    private void syncTraversalKeys() {
+        field.setFocusTraversalKeysEnabled(!ghost.isShown() && traversalKeysEnabled);
+    }
+
     // ── Calcul et affichage ──────────────────────────────────────────────────
     /**
      * Candidats qui commencent par la saisie (casse ignorée), hors valeur
@@ -284,13 +458,14 @@ public class AutoComplete {
         if (candidates == null) {
             return List.of();
         }
-        return candidates.stream()
-                .filter(c -> c != null && !c.equals(typed)
-                        && c.regionMatches(true, 0, typed, 0, typed.length()))
-                .distinct()
-                .sorted(String.CASE_INSENSITIVE_ORDER)
-                .limit(maxSuggestions)
-                .toList();
+        TreeSet<String> matches = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        for (String c : candidates) {
+            if (c != null && !c.equals(typed)
+                    && c.regionMatches(true, 0, typed, 0, typed.length())) {
+                matches.add(c);
+            }
+        }
+        return List.copyOf(matches);
     }
 
     /**
@@ -301,17 +476,46 @@ public class AutoComplete {
             return;
         }
         listModel.clear();
-        listModel.addAll(matches);
+        listModel.addAll(matches.subList(0, Math.min(matches.size(), maxSuggestions)));
         list.setFont(field.getFont());
         list.clearSelection();
 
-        JWindow window = ensurePopup();
-        window.pack();
-        window.setSize(Math.max(window.getWidth(), field.getWidth()), window.getHeight());
-        Point p = field.getLocationOnScreen();
-        window.setLocation(p.x, p.y + field.getHeight());
-        if (!window.isVisible()) {
-            window.setVisible(true);
+        ensurePopup().pack();
+        placePopup();
+    }
+
+    /** Sous le champ pour une valeur, sous le mot en cours pour un texte. */
+    private void placePopup() {
+        if (!field.isShowing()) {
+            hidePopup();
+            return;
+        }
+        Point p;
+        int width = popup.getPreferredSize().width;
+        if (isWordMode()) {
+            try {
+                Rectangle2D caret = field.modelToView2D(anchor);
+                if (caret == null || !field.getVisibleRect().intersects(
+                        caret.getX(), caret.getY(), 1, caret.getHeight())) {
+                    hidePopup();
+                    return;
+                }
+                Rectangle2D word = field.modelToView2D(Math.max(0, anchor - typedPrefix().length()));
+                p = new Point((int) word.getX(), (int) (caret.getY() + caret.getHeight()));
+                SwingUtilities.convertPointToScreen(p, field);
+            } catch (BadLocationException e) {
+                hidePopup(); // le texte a changé entre-temps
+                return;
+            }
+        } else {
+            p = field.getLocationOnScreen();
+            p.y += field.getHeight();
+            width = Math.max(width, field.getWidth());
+        }
+        popup.setSize(width, popup.getPreferredSize().height);
+        popup.setLocation(p);
+        if (!popup.isVisible()) {
+            popup.setVisible(true);
         }
     }
 
@@ -337,14 +541,24 @@ public class AutoComplete {
     }
 
     /**
-     * Remplace le texte du champ par la suggestion et ferme le popup.
+     * Remplace le champ entier ou le mot en cours, selon le composant.
      * L'édition n'est pas validée : l'utilisateur peut encore retoucher.
      */
     private void accept(String suggestion) {
+        if (field == null) {
+            return;
+        }
+        String typed = typedPrefix();
         adjusting = true;
         try {
-            field.setText(suggestion);
-            field.setCaretPosition(suggestion.length());
+            if (!isWordMode()) {
+                field.setText(suggestion);
+                field.setCaretPosition(suggestion.length());
+            } else if (!typed.isEmpty()) {
+                int caret = field.getCaretPosition();
+                field.select(caret - typed.length(), caret);
+                field.replaceSelection(suggestion);
+            }
         } finally {
             adjusting = false;
         }
@@ -368,6 +582,11 @@ public class AutoComplete {
      * Ferme le popup s'il est ouvert.
      */
     private void hide() {
+        clearGhost();
+        hidePopup();
+    }
+
+    private void hidePopup() {
         if (popup != null && popup.isVisible()) {
             popup.setVisible(false);
         }
